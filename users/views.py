@@ -5011,8 +5011,10 @@ class MechanicReviewListCreateView(APIView):
                 status=404,
             )
 
-        reviews = MechanicReview.objects.filter(mechanic=mechanic_profile).order_by(
-            "-created_at"
+        reviews = (
+            MechanicReview.objects.filter(mechanic=mechanic_profile)
+            .select_related("mechanic", "mechanic__user", "repair_request")
+            .order_by("-created_at")
         )
         paginator = self.pagination_class()
         paginated_reviews = paginator.paginate_queryset(reviews, request)
@@ -5083,6 +5085,24 @@ class MechanicReviewListCreateView(APIView):
                 status=400,
             )
 
+        # Optional repair_request linkage
+        repair_request = None
+        req_id = data.pop("request_id", None) or data.pop("repair_request_id", None)
+        if req_id:
+            from uuid import UUID
+            from mechanics.models import RepairRequest
+            try:
+                req_uuid = UUID(str(req_id))
+                repair_request = RepairRequest.objects.get(id=req_uuid)
+            except (ValueError, TypeError, RepairRequest.DoesNotExist):
+                return Response(
+                    api_response(
+                        message="Invalid or non-existent request_id.",
+                        status=False,
+                    ),
+                    status=400,
+                )
+
         # Remove user_id from data if present (it's in the URL)
         data.pop("user_id", None)
 
@@ -5092,7 +5112,11 @@ class MechanicReviewListCreateView(APIView):
         )
         if serializer.is_valid():
             # Use the MechanicProfile's ID (integer) instead of UUID
-            serializer.save(user=request.user, mechanic=mechanic_profile)
+            serializer.save(
+                user=request.user,
+                mechanic=mechanic_profile,
+                repair_request=repair_request,
+            )
             return Response(
                 api_response(
                     message="Review created successfully.",
@@ -7090,8 +7114,14 @@ class PaystackWebhookView(APIView):
                 from django.db import transaction
 
                 with transaction.atomic():
+                    metadata = data.get("metadata") or {}
+                    # Handle VIN history report payment
+                    if metadata.get("type") == "vin_history_report":
+                        from vehicles.services import handle_vin_history_webhook
+
+                        handle_vin_history_webhook(data)
                     # Handle wallet top-up
-                    if reference.startswith("TOPUP_"):
+                    elif reference.startswith("TOPUP_"):
                         self._handle_wallet_topup(data)
                     # Handle subscription payment
                     elif reference.startswith("SUB_"):

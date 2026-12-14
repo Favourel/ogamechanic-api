@@ -126,6 +126,45 @@ class ProductViewAdmin(admin.ModelAdmin):
     list_per_page = 30
 
 
+class ProductRequestImageInline(admin.TabularInline):
+    model = models.ProductRequestImage
+    extra = 0
+    fields = ('image', 'ordering', 'created_at')
+    readonly_fields = ('created_at',)
+
+
+class ProductRequestReplyInline(admin.TabularInline):
+    model = models.ProductRequestReply
+    extra = 0
+    fields = ('seller', 'product', 'note', 'created_at')
+    readonly_fields = ('created_at',)
+    autocomplete_fields = ('seller', 'product')
+
+
+@admin.register(models.ProductRequest)
+class ProductRequestAdmin(admin.ModelAdmin):
+    list_display = (
+        'title', 'requester', 'category', 'status',
+        'location_state', 'expires_at', 'created_at'
+    )
+    search_fields = ('title', 'requester__email', 'vehicle_make', 'vehicle_model', 'vehicle_vin')
+    list_filter = ('status', 'condition', 'created_at')
+    readonly_fields = ('created_at', 'updated_at')
+    inlines = [ProductRequestImageInline, ProductRequestReplyInline]
+    autocomplete_fields = ('requester', 'category')
+    list_per_page = 30
+
+
+@admin.register(models.ProductRequestReply)
+class ProductRequestReplyAdmin(admin.ModelAdmin):
+    list_display = ('product_request', 'seller', 'product', 'created_at')
+    search_fields = ('product_request__title', 'seller__email', 'product__name')
+    list_filter = ('created_at',)
+    readonly_fields = ('created_at',)
+    autocomplete_fields = ('product_request', 'seller', 'product')
+    list_per_page = 30
+
+
 # Register all other models from products app that are not already registered above  # noqa
 already_registered = {
     models.Category,
@@ -140,6 +179,8 @@ already_registered = {
     models.BiddingWindow,
     models.Bid,
     models.ProductView,
+    models.ProductRequest,
+    models.ProductRequestReply,
 }
 
 for model in vars(models).values():

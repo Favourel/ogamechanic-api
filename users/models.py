@@ -656,6 +656,13 @@ class MechanicReview(models.Model):
         on_delete=models.CASCADE,
         related_name='mechanic_reviews'
     )
+    repair_request = models.ForeignKey(
+        'mechanics.RepairRequest',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='mechanic_reviews',
+    )
     rating = models.PositiveSmallIntegerField(
         choices=[(i, str(i)) for i in range(1, 6)]
     )

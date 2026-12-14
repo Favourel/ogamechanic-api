@@ -514,6 +514,12 @@ class WebhookService:
         """Handle successful charge webhook."""
         reference = data.get('reference')
         amount = data.get('amount', 0) / 100  # Convert from kobo
+        metadata = data.get('metadata') or {}
+
+        # Handle VIN history report payment
+        if metadata.get('type') == 'vin_history_report':
+            from vehicles.services import handle_vin_history_webhook
+            return handle_vin_history_webhook(data)
 
         # Handle wallet top-up
         if reference.startswith('TOPUP_'):

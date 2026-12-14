@@ -99,6 +99,8 @@ urlpatterns = [
          include('mechanics.urls', namespace='mechanics')),
     path('api/v1/rentals/',
          include('rentals.urls', namespace='rentals')),
+    path('api/v1/vehicles/',
+         include('vehicles.urls', namespace='vehicles')),
     # path('api/v1/analytics/',
     #      include('analytics.urls', namespace='analytics')),
 

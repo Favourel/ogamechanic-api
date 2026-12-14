@@ -26,6 +26,10 @@ from .views import (
     ActiveBiddingProductListView,
     BidDetailView,
     ProductViewersView,
+    ProductRequestListCreateView,
+    ProductRequestDetailView,
+    ProductRequestReplyCreateView,
+    ProductRequestStatusUpdateView,
 )
 
 app_name = 'products'
@@ -36,6 +40,28 @@ urlpatterns = [
     path('categories/', CategoryListView.as_view(), name='category-list'),
     path('home/', HomeView.as_view(), name='home'),
     
+    # Product Requests (Reverse Marketplace)
+    path(
+        'requests/',
+        ProductRequestListCreateView.as_view(),
+        name='product-request-list-create'
+    ),
+    path(
+        'requests/<uuid:id>/',
+        ProductRequestDetailView.as_view(),
+        name='product-request-detail'
+    ),
+    path(
+        'requests/<uuid:id>/replies/',
+        ProductRequestReplyCreateView.as_view(),
+        name='product-request-reply-create'
+    ),
+    path(
+        'requests/<uuid:id>/status/',
+        ProductRequestStatusUpdateView.as_view(),
+        name='product-request-status-update'
+    ),
+
     # Product Management
     path('products/', ProductListCreateView.as_view(), name='product-list-create'),
     path('products/<uuid:product_id>/images/upload/', ProductImageCreateView.as_view(), name='product-image-create'),

@@ -8,7 +8,8 @@ from django.db.models import (Q, Sum, Count, F, DecimalField,
                               Func, Avg, Prefetch, Exists, OuterRef)
 from .models import (Product, Category, ProductImage,
                      Order, Cart, CartItem, OrderItem, ProductReview,
-                     FollowMerchant, FavoriteProduct)
+                     FollowMerchant, FavoriteProduct,
+                     ProductRequest, ProductRequestImage, ProductRequestReply)
 from .serializers import (
     ProductSerializer, ProductCreateSerializer, CategorySerializer,
     HomeResponseSerializer, OrderSerializer, CartSerializer,
@@ -16,7 +17,10 @@ from .serializers import (
     FollowMerchantListSerializer, FavoriteProductSerializer,
     FavoriteProductListSerializer, ProductImageSerializer,
     ProductImageUpdateSerializer, BiddingWindowSerializer,
-    BidSerializer, BidUpdateSerializer
+    BidSerializer, BidUpdateSerializer,
+    ProductRequestCreateSerializer, ProductRequestListSerializer,
+    ProductRequestDetailSerializer, ProductRequestReplySerializer,
+    ProductRequestReplyCreateSerializer, ProductRequestStatusUpdateSerializer,
 )
 from ogamechanic.modules.utils import (
     api_response, get_incoming_request_checks, incoming_request_checks,
@@ -42,7 +46,12 @@ from products.tasks import (
     send_customer_refund_email,
 )
 from ogamechanic.modules.paginations import CustomLimitOffsetPagination
-from users.throttling import UserRateThrottle
+from users.throttling import (
+    UserRateThrottle,
+    ProductRequestCreateThrottle,
+    ProductRequestReplyThrottle,
+)
+from rest_framework.pagination import PageNumberPagination
 import logging
 import traceback
 
@@ -309,16 +318,64 @@ class ProductListCreateView(APIView):
                     ),
                     status=status.HTTP_403_FORBIDDEN
                 )
+            product_request_id = data.get("product_request_id")
+            linked_request = None
+            if product_request_id:
+                from uuid import UUID
+                try:
+                    req_uuid = UUID(str(product_request_id))
+                    linked_request = ProductRequest.objects.get(id=req_uuid)
+                except (ValueError, TypeError, ProductRequest.DoesNotExist):
+                    return Response(
+                        api_response(
+                            message="Invalid or non-existent product_request_id.",
+                            status=False,
+                        ),
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if linked_request.status != "open" or linked_request.expires_at <= timezone.now():
+                    return Response(
+                        api_response(
+                            message="This product request is no longer open for replies.",
+                            status=False,
+                        ),
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if linked_request.requester_id == user.id:
+                    return Response(
+                        api_response(
+                            message="You cannot reply to your own product request.",
+                            status=False,
+                        ),
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if ProductRequestReply.objects.filter(
+                    product_request=linked_request, seller=user
+                ).count() >= 3:
+                    return Response(
+                        api_response(
+                            message="You can submit at most 3 replies per product request.",
+                            status=False,
+                        ),
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
             serializer = ProductCreateSerializer(
                 data=data, context={'request': request}
             )
             if serializer.is_valid():
-                product = serializer.save(merchant=user)
-                # images = request.FILES.getlist('images')
-                # for idx, image in enumerate(images):
-                #     ProductImage.objects.create(
-                #         product=product, image=image, ordering=idx
-                #     )
+                with transaction.atomic():
+                    product = serializer.save(merchant=user)
+                    if linked_request is not None:
+                        reply = ProductRequestReply.objects.create(
+                            product_request=linked_request,
+                            seller=user,
+                            product=product,
+                            note=str(data.get("reply_note") or ""),
+                        )
+                        transaction.on_commit(
+                            lambda r=reply: _safe_notify_buyer_reply(r)
+                        )
                 return Response(
                     api_response(
                         message="Product created successfully.",
@@ -4287,5 +4344,482 @@ class BidDetailView(APIView):
         return Response(
             api_response("Bid deleted successfully", True),
             status=status.HTTP_200_OK
+        )
+
+
+def _extract_request_payload(request):
+    """Support both direct JSON/multipart payloads and legacy inbound envelope."""
+    data = request.data
+    if isinstance(data, dict) and "requestType" in data and isinstance(data.get("data"), dict):
+        return data["data"]
+    return data
+
+
+def _is_seller(user):
+    from users.models import Role
+    return bool(
+        user
+        and user.is_authenticated
+        and user.roles.filter(name__in=[Role.MERCHANT, Role.VEHICLE_RENTAL]).exists()
+    )
+
+
+def _safe_notify_sellers(product_request_id):
+    from products.tasks import notify_sellers_of_product_request
+    try:
+        notify_sellers_of_product_request.delay(product_request_id)
+    except Exception:
+        try:
+            notify_sellers_of_product_request(product_request_id)
+        except Exception as exc:
+            logger.warning(f"Failed to dispatch seller notifications: {exc}")
+
+
+def _safe_notify_buyer_reply(reply):
+    from products.tasks import notify_buyer_of_product_request_reply
+    try:
+        notify_buyer_of_product_request_reply(reply)
+    except Exception as exc:
+        logger.warning(f"Failed to notify buyer of product request reply: {exc}")
+
+
+class ProductRequestPagination(PageNumberPagination):
+    page_size = 10
+    page_size_query_param = 'page_size'
+    max_page_size = 100
+
+
+class ProductRequestListCreateView(APIView):
+    """
+    GET  /api/v1/products/requests/?scope=mine|marketplace
+    POST /api/v1/products/requests/
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    parser_classes = [parsers.MultiPartParser, parsers.FormParser, parsers.JSONParser]
+    pagination_class = ProductRequestPagination
+
+    def get_throttles(self):
+        if self.request.method == 'POST':
+            return [ProductRequestCreateThrottle()]
+        return [UserRateThrottle()]
+
+    @swagger_auto_schema(
+        operation_summary="List Product Requests",
+        manual_parameters=[
+            openapi.Parameter('scope', openapi.IN_QUERY, type=openapi.TYPE_STRING, description="'mine' or 'marketplace'"),
+            openapi.Parameter('category_id', openapi.IN_QUERY, type=openapi.TYPE_INTEGER),
+            openapi.Parameter('state', openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter('search', openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter('page', openapi.IN_QUERY, type=openapi.TYPE_INTEGER),
+        ],
+        responses={200: ProductRequestListSerializer(many=True)},
+    )
+    def get(self, request):
+        scope = request.query_params.get('scope', 'mine')
+        queryset = (
+            ProductRequest.objects.select_related('category', 'requester')
+            .prefetch_related('images')
+            .annotate(
+                replies_count_val=Count('replies', distinct=True),
+                has_my_reply_val=Exists(
+                    ProductRequestReply.objects.filter(
+                        product_request=OuterRef('pk'),
+                        seller=request.user,
+                    )
+                ),
+            )
+            .order_by('-created_at')
+        )
+
+        if scope == 'marketplace':
+            if not _is_seller(request.user):
+                return Response(
+                    api_response(
+                        message="Only sellers can browse the marketplace request feed.",
+                        status=False,
+                    ),
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            queryset = queryset.filter(
+                status='open',
+                expires_at__gt=timezone.now(),
+            ).exclude(requester=request.user)
+
+            category_id = request.query_params.get('category_id')
+            if category_id:
+                try:
+                    cat_id = int(category_id)
+                except (ValueError, TypeError):
+                    return Response(
+                        api_response(message="Invalid category_id.", status=False),
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                queryset = queryset.filter(
+                    Q(category_id=cat_id) | Q(category__parent_category_id=cat_id)
+                )
+
+            state = request.query_params.get('state')
+            if state:
+                queryset = queryset.filter(location_state__icontains=state.strip())
+
+            search = request.query_params.get('search')
+            if search:
+                s = search.strip()
+                queryset = queryset.filter(
+                    Q(title__icontains=s)
+                    | Q(description__icontains=s)
+                    | Q(vehicle_make__icontains=s)
+                    | Q(vehicle_model__icontains=s)
+                    | Q(vehicle_vin__icontains=s)
+                )
+        elif scope in ('mine', '', None):
+            queryset = queryset.filter(requester=request.user)
+        else:
+            return Response(
+                api_response(
+                    message="Invalid scope. Use 'mine' or 'marketplace'.",
+                    status=False,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = ProductRequestListSerializer(
+            page, many=True, context={'request': request}
+        )
+        paginated_data = paginator.get_paginated_response(serializer.data).data
+        return Response(
+            api_response(
+                message="Product requests retrieved",
+                status=True,
+                data=paginated_data,
+            ),
+            status=status.HTTP_200_OK,
+        )
+
+    @swagger_auto_schema(
+        operation_summary="Create a Product Request",
+        request_body=ProductRequestCreateSerializer,
+        responses={201: ProductRequestListSerializer()},
+    )
+    def post(self, request):
+        payload = _extract_request_payload(request)
+        uploaded_images = (
+            request.FILES.getlist('uploaded_images[]')
+            or request.FILES.getlist('uploaded_images')
+            or request.FILES.getlist('images')
+        )
+        if len(uploaded_images) > 3:
+            return Response(
+                api_response(
+                    message="Maximum of 3 reference images allowed.",
+                    status=False,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = ProductRequestCreateSerializer(
+            data=payload, context={'request': request}
+        )
+        if not serializer.is_valid():
+            return Response(
+                api_response(
+                    message="Invalid product request data.",
+                    status=False,
+                    errors=serializer.errors,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            pr = serializer.save(requester=request.user)
+            for idx, img_file in enumerate(uploaded_images):
+                ProductRequestImage.objects.create(
+                    product_request=pr,
+                    image=img_file,
+                    ordering=idx,
+                )
+            transaction.on_commit(lambda: _safe_notify_sellers(str(pr.id)))
+
+        return Response(
+            api_response(
+                message="Product request submitted. Sellers have been notified.",
+                status=True,
+                data=ProductRequestListSerializer(
+                    pr, context={'request': request}
+                ).data,
+            ),
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ProductRequestDetailView(APIView):
+    """
+    GET /api/v1/products/requests/{id}/
+    Enforces strict server-side reply visibility:
+    - Buyer (requester) sees all replies.
+    - Seller sees ONLY their own replies.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [UserRateThrottle]
+
+    @swagger_auto_schema(
+        operation_summary="Get Product Request Detail",
+        responses={200: ProductRequestDetailSerializer()},
+    )
+    def get(self, request, id):
+        from uuid import UUID
+        try:
+            req_uuid = UUID(str(id))
+        except (ValueError, TypeError):
+            return Response(
+                api_response(message="Invalid product request ID.", status=False),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            pr = (
+                ProductRequest.objects.select_related('category', 'requester')
+                .prefetch_related('images')
+                .get(id=req_uuid)
+            )
+        except ProductRequest.DoesNotExist:
+            return Response(
+                api_response(message="Product request not found.", status=False),
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if pr.requester_id != request.user.id and not _is_seller(request.user):
+            return Response(
+                api_response(
+                    message="You do not have permission to view this product request.",
+                    status=False,
+                ),
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = ProductRequestDetailSerializer(
+            pr, context={'request': request}
+        )
+        return Response(
+            api_response(
+                message="Product request details",
+                status=True,
+                data=serializer.data,
+            ),
+            status=status.HTTP_200_OK,
+        )
+
+
+class ProductRequestReplyCreateView(APIView):
+    """
+    POST /api/v1/products/requests/{id}/replies/
+    Allows a seller to attach a product from their store to a ProductRequest.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [ProductRequestReplyThrottle]
+
+    @swagger_auto_schema(
+        operation_summary="Reply to a Product Request with a Product",
+        request_body=ProductRequestReplyCreateSerializer,
+        responses={201: ProductRequestReplySerializer()},
+    )
+    def post(self, request, id):
+        if not _is_seller(request.user):
+            return Response(
+                api_response(
+                    message="Only sellers can reply to product requests.",
+                    status=False,
+                ),
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if (
+            hasattr(request.user, 'merchant_profile')
+            and not request.user.merchant_profile.is_approved
+        ):
+            return Response(
+                api_response(
+                    message="Your merchant account must be approved to reply to requests.",
+                    status=False,
+                ),
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        from uuid import UUID
+        try:
+            req_uuid = UUID(str(id))
+        except (ValueError, TypeError):
+            return Response(
+                api_response(message="Invalid product request ID.", status=False),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            pr = ProductRequest.objects.select_related('requester').get(id=req_uuid)
+        except ProductRequest.DoesNotExist:
+            return Response(
+                api_response(message="Product request not found.", status=False),
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if pr.status != 'open' or pr.expires_at <= timezone.now():
+            return Response(
+                api_response(
+                    message="This product request is no longer open for replies.",
+                    status=False,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if pr.requester_id == request.user.id:
+            return Response(
+                api_response(
+                    message="You cannot reply to your own product request.",
+                    status=False,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = _extract_request_payload(request)
+        serializer = ProductRequestReplyCreateSerializer(data=payload)
+        if not serializer.is_valid():
+            return Response(
+                api_response(
+                    message="Invalid reply data.",
+                    status=False,
+                    errors=serializer.errors,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        product_id = serializer.validated_data['product_id']
+        note = serializer.validated_data.get('note', '')
+
+        try:
+            product = Product.objects.select_related('category').prefetch_related('images').get(id=product_id)
+        except Product.DoesNotExist:
+            return Response(
+                api_response(message="Product not found.", status=False),
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if product.merchant_id != request.user.id:
+            return Response(
+                api_response(
+                    message="You can only attach products owned by your store.",
+                    status=False,
+                ),
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if ProductRequestReply.objects.filter(
+            product_request=pr, product=product
+        ).exists():
+            return Response(
+                api_response(
+                    message="This product has already been attached to this request.",
+                    status=False,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if ProductRequestReply.objects.filter(
+            product_request=pr, seller=request.user
+        ).count() >= 3:
+            return Response(
+                api_response(
+                    message="You can submit at most 3 replies per product request.",
+                    status=False,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        reply = ProductRequestReply.objects.create(
+            product_request=pr,
+            seller=request.user,
+            product=product,
+            note=note,
+        )
+        _safe_notify_buyer_reply(reply)
+
+        return Response(
+            api_response(
+                message="Reply submitted successfully.",
+                status=True,
+                data=ProductRequestReplySerializer(
+                    reply, context={'request': request}
+                ).data,
+            ),
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ProductRequestStatusUpdateView(APIView):
+    """
+    PATCH /api/v1/products/requests/{id}/status/
+    Allows the buyer (owner) to mark a request as 'fulfilled' or 'closed'.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+    throttle_classes = [UserRateThrottle]
+
+    @swagger_auto_schema(
+        operation_summary="Update Product Request Status",
+        request_body=ProductRequestStatusUpdateSerializer,
+        responses={200: ProductRequestListSerializer()},
+    )
+    def patch(self, request, id):
+        from uuid import UUID
+        try:
+            req_uuid = UUID(str(id))
+        except (ValueError, TypeError):
+            return Response(
+                api_response(message="Invalid product request ID.", status=False),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            pr = ProductRequest.objects.get(id=req_uuid)
+        except ProductRequest.DoesNotExist:
+            return Response(
+                api_response(message="Product request not found.", status=False),
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if pr.requester_id != request.user.id:
+            return Response(
+                api_response(
+                    message="Only the request owner can update its status.",
+                    status=False,
+                ),
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        serializer = ProductRequestStatusUpdateSerializer(
+            data=_extract_request_payload(request)
+        )
+        if not serializer.is_valid():
+            return Response(
+                api_response(
+                    message="Invalid status update.",
+                    status=False,
+                    errors=serializer.errors,
+                ),
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pr.status = serializer.validated_data['status']
+        pr.save(update_fields=['status', 'updated_at'])
+
+        return Response(
+            api_response(
+                message="Product request status updated.",
+                status=True,
+                data=ProductRequestListSerializer(
+                    pr, context={'request': request}
+                ).data,
+            ),
+            status=status.HTTP_200_OK,
         )
 

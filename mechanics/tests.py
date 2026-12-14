@@ -218,10 +218,19 @@ class MechanicRequestFlowIntegrationTest(APITestCase):
         )
         self.assertEqual(rate_resp.status_code, status.HTTP_201_CREATED)
         self.assertTrue(rate_resp.data['status'])
+        self.assertEqual(rate_resp.data['data']['mechanic_id'], self.mechanic_profile.id)
+        self.assertEqual(str(rate_resp.data['data']['request_id']), str(repair.id))
 
         review = MechanicReview.objects.get(mechanic=self.mechanic_profile, user=self.customer)
         self.assertEqual(review.rating, 5)
+        self.assertEqual(review.repair_request_id, repair.id)
         self.assertEqual(review.comment, "Mike did an exceptional job, car drives like new!")
+
+        # Also verify GET /api/v1/users/mechanics/<user_id>/reviews/ returns both IDs
+        reviews_list_resp = self.get_inbound(f"/api/v1/users/mechanics/{self.mechanic.id}/reviews/")
+        self.assertEqual(reviews_list_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(reviews_list_resp.data['data'][0]['mechanic_id'], self.mechanic_profile.id)
+        self.assertEqual(str(reviews_list_resp.data['data'][0]['request_id']), str(repair.id))
 
         # Step 8: Mechanic checks consolidated earnings
         self.client.force_authenticate(user=self.mechanic)

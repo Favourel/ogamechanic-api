@@ -323,3 +323,130 @@ def send_customer_refund_email(self, order_id, customer_email):
             f"Failed to send refund email to {customer_email} for order {order_id}: {exc}"  # noqa
         )
         self.retry(exc=exc)
+
+
+@shared_task(name="products.expire_stale_product_requests")
+def expire_stale_product_requests():
+    """
+    Mark open ProductRequest records whose expires_at has passed as expired.
+    """
+    from products.models import ProductRequest
+
+    expired_count = ProductRequest.objects.filter(
+        status="open",
+        expires_at__lt=timezone.now(),
+    ).update(status="expired")
+    logging.getLogger(__name__).info(
+        f"Expired {expired_count} stale product requests."
+    )
+    return expired_count
+
+
+@shared_task(name="products.notify_sellers_of_product_request")
+def notify_sellers_of_product_request(product_request_id):
+    """
+    Send push + in-app notifications to active sellers when a buyer submits
+    a new ProductRequest.
+    """
+    from products.models import ProductRequest
+    from users.models import Role
+    from users.services import NotificationService
+
+    logger = logging.getLogger(__name__)
+    try:
+        pr = ProductRequest.objects.select_related("category", "requester").get(
+            id=product_request_id
+        )
+    except ProductRequest.DoesNotExist:
+        logger.warning(f"ProductRequest {product_request_id} not found for notification.")
+        return 0
+
+    seller_roles = Role.objects.filter(name__in=[Role.MERCHANT, Role.VEHICLE_RENTAL])
+    merchant_role = seller_roles.filter(name=Role.MERCHANT).first()
+
+    sellers = (
+        User.objects.filter(
+            roles__in=seller_roles,
+            is_active=True,
+        )
+        .exclude(id=pr.requester_id)
+        .distinct()
+    )
+
+    # Prefer approved merchants when a MerchantProfile exists
+    sellers = sellers.filter(
+        merchant_profile__isnull=True
+    ) | sellers.filter(
+        merchant_profile__is_approved=True,
+        merchant_profile__is_active=True,
+    )
+    sellers = sellers.distinct()
+
+    title = "New Product Request"
+    body = f'A buyer is looking for "{pr.title}"'
+    extra_data = {
+        "type": "product_request_new",
+        "request_id": str(pr.id),
+    }
+
+    notified = 0
+    for seller in sellers.iterator():
+        try:
+            NotificationService.create_notification(
+                user=seller,
+                title=title,
+                message=body,
+                notification_type="info",
+                related_object=pr,
+                related_object_type="ProductRequest",
+                role=merchant_role or getattr(seller, "active_role", None),
+                extra_data=extra_data,
+            )
+            notified += 1
+        except Exception as exc:
+            logger.warning(f"Failed to notify seller {seller.id}: {exc}")
+
+    return notified
+
+
+def notify_buyer_of_product_request_reply(reply):
+    """
+    Send push + in-app notification to the buyer when a seller replies
+    to their ProductRequest with a product.
+    """
+    from users.models import Role
+    from users.services import NotificationService
+
+    pr = reply.product_request
+    seller = reply.seller
+    product = reply.product
+
+    merchant_profile = getattr(seller, "merchant_profile", None)
+    store_name = (
+        merchant_profile.store_name
+        if merchant_profile and merchant_profile.store_name
+        else (seller.get_full_name() or seller.email)
+    )
+    primary_role = Role.objects.filter(name=Role.PRIMARY_USER).first()
+
+    title = "Seller Found Your Item!"
+    body = (
+        f"{store_name} replied to your request with a matching product "
+        f"(₦{product.price:,.0f})"
+    )
+    extra_data = {
+        "type": "product_request_reply",
+        "request_id": str(pr.id),
+        "product_id": str(product.id),
+    }
+
+    NotificationService.create_notification(
+        user=pr.requester,
+        title=title,
+        message=body,
+        notification_type="success",
+        related_object=pr,
+        related_object_type="ProductRequest",
+        role=primary_role or getattr(pr.requester, "active_role", None),
+        extra_data=extra_data,
+    )

@@ -881,3 +881,149 @@ class ProductView(models.Model):
     def __str__(self):
         viewer = self.user.email if self.user else f"Guest ({self.ip_address})"
         return f"{viewer} viewed {self.product.name} ({self.view_count} times)"
+
+
+def default_product_request_expiry():
+    """Return default expiry timestamp for a new ProductRequest."""
+    from datetime import timedelta
+    days = getattr(settings, 'PRODUCT_REQUEST_EXPIRY_DAYS', 14)
+    return timezone.now() + timedelta(days=days)
+
+
+class ProductRequest(models.Model):
+    """
+    Reverse-marketplace request posted by a buyer when a spare part or
+    vehicle is not found in the store.
+    """
+    CONDITION_CHOICES = [
+        ('new', 'New'),
+        ('tokunbo', 'Tokunbo'),
+        ('used', 'Used'),
+        ('any', 'Any'),
+    ]
+
+    STATUS_CHOICES = [
+        ('open', 'Open'),
+        ('fulfilled', 'Fulfilled'),
+        ('closed', 'Closed'),
+        ('expired', 'Expired'),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    requester = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='product_requests',
+    )
+    title = models.CharField(max_length=150)
+    description = models.TextField(blank=True, default='')
+    category = models.ForeignKey(
+        Category,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='product_requests',
+    )
+    vehicle_make = models.CharField(max_length=80, blank=True, default='')
+    vehicle_model = models.CharField(max_length=80, blank=True, default='')
+    vehicle_year = models.IntegerField(null=True, blank=True)
+    vehicle_vin = models.CharField(max_length=17, blank=True, default='')
+    condition = models.CharField(
+        max_length=20,
+        choices=CONDITION_CHOICES,
+        default='any',
+    )
+    budget_min = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    budget_max = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )
+    location_state = models.CharField(max_length=80, blank=True, default='')
+    reference_images = models.JSONField(default=list, blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='open',
+        db_index=True,
+    )
+    expires_at = models.DateTimeField(default=default_product_request_expiry)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['status', 'expires_at', 'created_at']),
+            models.Index(fields=['requester', 'created_at']),
+            models.Index(fields=['category', 'status']),
+        ]
+
+    def __str__(self):
+        return f"{self.title} ({self.status})"
+
+    @property
+    def is_expired(self):
+        return self.status == 'expired' or (
+            self.status == 'open' and self.expires_at <= timezone.now()
+        )
+
+
+class ProductRequestImage(models.Model):
+    """Reference images uploaded by a buyer for a ProductRequest (max 3)."""
+    product_request = models.ForeignKey(
+        ProductRequest,
+        on_delete=models.CASCADE,
+        related_name='images',
+    )
+    image = models.ImageField(upload_to='product_requests/images/')
+    ordering = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['ordering', 'created_at']
+        indexes = [
+            models.Index(fields=['product_request']),
+        ]
+
+    def __str__(self):
+        return f"Image for request {self.product_request_id}"
+
+
+class ProductRequestReply(models.Model):
+    """
+    A seller's reply to a ProductRequest linking one of their Marketplace products.
+    """
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    product_request = models.ForeignKey(
+        ProductRequest,
+        on_delete=models.CASCADE,
+        related_name='replies',
+    )
+    seller = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='product_request_replies',
+    )
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name='request_replies',
+    )
+    note = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['product_request', 'product'],
+                name='unique_product_request_reply_product',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['product_request', 'seller']),
+        ]
+
+    def __str__(self):
+        return f"Reply by {self.seller_id} on {self.product_request_id}"

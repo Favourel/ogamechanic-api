@@ -521,15 +521,22 @@ class TrainingSessionParticipantListSerializer(serializers.ModelSerializer):
 
 class MechanicReviewSerializer(serializers.ModelSerializer):
     mechanic = MechanicProfileSerializer(read_only=True)
+    mechanic_id = serializers.IntegerField(source="mechanic.id", read_only=True)
+    request_id = serializers.UUIDField(
+        source="repair_request.id", read_only=True, allow_null=True
+    )
     user = UserSerializer(read_only=True)
 
     class Meta:
         model = MechanicReview
         fields = [
-            'id', 'mechanic', 'user', 'rating', 'comment',
-            'created_at', 'updated_at'
+            'id', 'mechanic_id', 'request_id', 'mechanic', 'user',
+            'rating', 'comment', 'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'mechanic', 'user', 'created_at', 'updated_at']  # noqa
+        read_only_fields = [
+            'id', 'mechanic_id', 'request_id', 'mechanic', 'user',
+            'created_at', 'updated_at'
+        ]  # noqa
         ref_name = (
             "MechanicsMechanicReviewSerializer"
         )

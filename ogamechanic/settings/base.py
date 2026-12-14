@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     'couriers.apps.CouriersConfig',
     'mechanics.apps.MechanicsConfig',
     'rentals.apps.RentalsConfig',
+    'vehicles.apps.VehiclesConfig',
 ]
 
 MIDDLEWARE = [
@@ -158,6 +159,10 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'auth': '30/minute',
         'user': '300/minute',
+        'vin_search': '20/hour',
+        'vin_payment': '10/hour',
+        'product_request_create': '5/day',
+        'product_request_reply': '30/day',
     },
     'DEFAULT_PARSER_CLASSES': [
         'rest_framework.parsers.JSONParser',
@@ -359,7 +364,14 @@ CELERY_BEAT_SCHEDULE = {
         'task': 'communications.auto_close_stale_conversations',
         'schedule': crontab(hour=2, minute=0),  # Daily at 2 AM
     },
+
+    'expire-stale-product-requests': {
+        'task': 'products.expire_stale_product_requests',
+        'schedule': crontab(hour=1, minute=0),  # Daily at 1 AM
+    },
 }
+
+PRODUCT_REQUEST_EXPIRY_DAYS = int(os.getenv('PRODUCT_REQUEST_EXPIRY_DAYS', 14))
 
 CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
 
@@ -417,4 +429,9 @@ DIDIT_MOCK_SUCCESS = os.getenv('DIDIT_MOCK_SUCCESS', 'False').lower() in ('true'
 # Repair Request & Settlement Rules
 PLATFORM_COMMISSION_PERCENTAGE = int(os.getenv('PLATFORM_COMMISSION_PERCENTAGE', 10))
 REPAIR_COST_MAX_VARIANCE_PERCENTAGE = int(os.getenv('REPAIR_COST_MAX_VARIANCE_PERCENTAGE', 30))
+
+# VIN History & VehicleDatabases Configuration
+VEHICLE_DATABASES_API_KEY = os.getenv('VEHICLE_DATABASES_API_KEY', '')
+VIN_REPORT_PRICE_NGN = int(os.getenv('VIN_REPORT_PRICE_NGN', 3000))
+VIN_CACHE_TTL_DAYS = int(os.getenv('VIN_CACHE_TTL_DAYS', 7))
 

@@ -3007,6 +3007,7 @@ class RateMechanicView(APIView):
             mechanic=mechanic_profile,
             user=request.user,
             defaults={
+                'repair_request': repair_request,
                 'rating': int(rating),
                 'comment': comment
             }

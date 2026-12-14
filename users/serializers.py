@@ -1196,18 +1196,18 @@ class DriverLocationUpdateSerializer(serializers.ModelSerializer):
 
 class MechanicReviewSerializer(serializers.ModelSerializer):
     user = serializers.StringRelatedField(read_only=True)
-    # mechanic_id = serializers.PrimaryKeyRelatedField(
-    #     read_only=True,
-    #     source="mechanic",
-    # )
+    mechanic_id = serializers.IntegerField(source="mechanic.id", read_only=True)
+    request_id = serializers.UUIDField(
+        source="repair_request.id", read_only=True, allow_null=True
+    )
     mechanic_info = serializers.SerializerMethodField()
 
     class Meta:
         model = MechanicReview
         fields = [
             "id",
-            # "mechanic",
-            # "mechanic_id",
+            "mechanic_id",
+            "request_id",
             "mechanic_info",
             "user",
             "rating",
@@ -1215,8 +1215,15 @@ class MechanicReviewSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "user",
-                            "created_at", "updated_at", "mechanic"]
+        read_only_fields = [
+            "id",
+            "mechanic_id",
+            "request_id",
+            "user",
+            "created_at",
+            "updated_at",
+            "mechanic",
+        ]
         ref_name = "UsersMechanicReviewSerializer"
 
     def validate(self, attrs):
@@ -1246,6 +1253,7 @@ class MechanicReviewSerializer(serializers.ModelSerializer):
         # Example fields: id, full_name, phone_number
         return {
             "id": getattr(mech, "id", None),
+            "user_id": str(mech.user.id) if getattr(mech, "user", None) else None,
             "full_name": getattr(mech, "full_name", None),
             "phone_number": getattr(mech, "phone_number", None),
             "city": getattr(mech, "city", None),
@@ -1302,6 +1310,7 @@ class DriverReviewSerializer(serializers.ModelSerializer):
         # Example fields: id, full_name, phone_number
         return {
             "id": getattr(mech, "id", None),
+            "user_id": str(mech.user.id) if getattr(mech, "user", None) else None,
             "full_name": getattr(mech, "full_name", None),
             "phone_number": getattr(mech, "phone_number", None),
             "city": getattr(mech, "city", None),

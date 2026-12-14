@@ -15,3 +15,19 @@ class UserRateThrottle(UserRateThrottle):
     """
     rate = '300/minute'  # 300 requests per minute
     scope = 'user'
+
+
+class ProductRequestCreateThrottle(UserRateThrottle):
+    """
+    Throttle for buyers creating product requests (max 5/day).
+    """
+    rate = '5/day'
+    scope = 'product_request_create'
+
+
+class ProductRequestReplyThrottle(UserRateThrottle):
+    """
+    Throttle for sellers replying to product requests (max 30/day).
+    """
+    rate = '30/day'
+    scope = 'product_request_reply'

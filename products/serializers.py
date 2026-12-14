@@ -2,7 +2,8 @@ from rest_framework import serializers
 from .models import (Category, Product, ProductImage,
                      ProductVehicleCompatibility, Order, OrderItem, Cart,
                      CartItem, ProductReview, FollowMerchant, FavoriteProduct,
-                     BiddingWindow, Bid)
+                     BiddingWindow, Bid, ProductRequest, ProductRequestImage,
+                     ProductRequestReply)
 from users.serializers import MechanicProfileSerializer, UserSerializer
 from django.db.models import Avg
 
@@ -1070,4 +1071,231 @@ class ProductViewersResponseSerializer(serializers.Serializer):
     offset = serializers.IntegerField()
     total_registered_viewers = serializers.IntegerField()
     viewers = ProductViewerCustomerSerializer(many=True)
+
+
+def _force_https_url(url):
+    if url and url.startswith("http://"):
+        return "https://" + url[len("http://"):]
+    return url
+
+
+def _build_abs_image_url(image_field, request=None):
+    if not image_field or not hasattr(image_field, 'url'):
+        return None
+    image_url = image_field.url
+    if request is not None:
+        return _force_https_url(request.build_absolute_uri(image_url))
+    from django.conf import settings
+    domain = getattr(settings, "SITE_DOMAIN", None)
+    if domain:
+        return _force_https_url(f"{domain}{image_url}")
+    return image_url
+
+
+class ProductRequestCreateSerializer(serializers.ModelSerializer):
+    """Serializer for buyers creating a new ProductRequest."""
+    category_id = serializers.PrimaryKeyRelatedField(
+        queryset=Category.objects.all(),
+        source='category',
+        required=False,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = ProductRequest
+        fields = [
+            'title', 'description', 'category_id',
+            'vehicle_make', 'vehicle_model', 'vehicle_year', 'vehicle_vin',
+            'condition', 'budget_min', 'budget_max', 'location_state',
+        ]
+
+    def validate_budget_min(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError("budget_min cannot be negative.")
+        return value
+
+    def validate_budget_max(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError("budget_max cannot be negative.")
+        return value
+
+    def validate_vehicle_year(self, value):
+        if value is not None and (value < 1900 or value > 2100):
+            raise serializers.ValidationError("Enter a valid vehicle year.")
+        return value
+
+    def validate_vehicle_vin(self, value):
+        if value:
+            value = value.strip().upper()
+            if len(value) > 17:
+                raise serializers.ValidationError("VIN cannot exceed 17 characters.")
+        return value
+
+    def validate(self, attrs):
+        budget_min = attrs.get('budget_min')
+        budget_max = attrs.get('budget_max')
+        if budget_min is not None and budget_max is not None and budget_min > budget_max:
+            raise serializers.ValidationError({
+                "budget_max": "budget_max must be greater than or equal to budget_min."
+            })
+        return attrs
+
+
+class ProductRequestReplySerializer(serializers.ModelSerializer):
+    """Serializer for a seller's ProductRequestReply with seller & product summary."""
+    seller = serializers.SerializerMethodField()
+    product = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ProductRequestReply
+        fields = ['id', 'note', 'created_at', 'seller', 'product']
+
+    def get_seller(self, obj):
+        seller = obj.seller
+        merchant_profile = getattr(seller, 'merchant_profile', None)
+        store_name = (
+            merchant_profile.store_name
+            if merchant_profile and merchant_profile.store_name
+            else (seller.get_full_name() or seller.email)
+        )
+        avg = (
+            ProductReview.objects.filter(product__merchant=seller)
+            .aggregate(avg_rating=Avg("rating"))
+            .get("avg_rating")
+        )
+        return {
+            "id": str(seller.id),
+            "store_name": store_name,
+            "rating": round(avg, 1) if avg is not None else None,
+        }
+
+    def get_product(self, obj):
+        product = obj.product
+        request = self.context.get('request')
+        images = ProductImageSerializer(
+            product.images.all(), many=True, context={'request': request}
+        ).data
+        category = (
+            {"id": product.category.id, "name": product.category.name}
+            if product.category else None
+        )
+        return {
+            "id": str(product.id),
+            "name": product.name,
+            "price": str(product.price),
+            "images": images,
+            "category": category,
+            "stock": product.stock,
+        }
+
+
+class ProductRequestListSerializer(serializers.ModelSerializer):
+    """Role-aware list serializer for ProductRequest (omits rival replies)."""
+    category = serializers.SerializerMethodField()
+    images = serializers.SerializerMethodField()
+    status = serializers.SerializerMethodField()
+    replies_count = serializers.SerializerMethodField()
+    has_my_reply = serializers.SerializerMethodField()
+    requester_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ProductRequest
+        fields = [
+            'id', 'title', 'description', 'category',
+            'vehicle_make', 'vehicle_model', 'vehicle_year', 'vehicle_vin',
+            'condition', 'budget_min', 'budget_max', 'location_state',
+            'images', 'status', 'replies_count', 'has_my_reply',
+            'requester_name', 'expires_at', 'created_at',
+        ]
+
+    def get_category(self, obj):
+        if obj.category:
+            return {"id": obj.category.id, "name": obj.category.name}
+        return None
+
+    def get_images(self, obj):
+        request = self.context.get('request')
+        urls = []
+        for img in obj.images.all():
+            url = _build_abs_image_url(img.image, request=request)
+            if url:
+                urls.append(url)
+        if obj.reference_images:
+            urls.extend(obj.reference_images)
+        return urls
+
+    def get_status(self, obj):
+        from django.utils import timezone
+        if obj.status == 'open' and obj.expires_at <= timezone.now():
+            return 'expired'
+        return obj.status
+
+    def get_replies_count(self, obj):
+        if hasattr(obj, 'replies_count_val'):
+            return obj.replies_count_val
+        return obj.replies.count()
+
+    def get_has_my_reply(self, obj):
+        if hasattr(obj, 'has_my_reply_val'):
+            return bool(obj.has_my_reply_val)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return False
+        return obj.replies.filter(seller=user).exists()
+
+    def get_requester_name(self, obj):
+        user = obj.requester
+        first = (user.first_name or '').strip()
+        last = (user.last_name or '').strip()
+        if first and last:
+            return f"{first} {last[0]}."
+        if first:
+            return first
+        return user.email.split('@')[0]
+
+
+class ProductRequestDetailSerializer(ProductRequestListSerializer):
+    """
+    Detail serializer with strict server-side privacy:
+    - Requester sees all replies.
+    - Seller sees ONLY their own replies (never rival sellers' replies).
+    """
+    is_owner = serializers.SerializerMethodField()
+    replies = serializers.SerializerMethodField()
+
+    class Meta(ProductRequestListSerializer.Meta):
+        fields = ProductRequestListSerializer.Meta.fields + ['is_owner', 'replies']
+
+    def get_is_owner(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        return bool(user and user.is_authenticated and obj.requester_id == user.id)
+
+    def get_replies(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return []
+        base_qs = obj.replies.select_related(
+            'seller', 'seller__merchant_profile', 'product', 'product__category'
+        ).prefetch_related('product__images').order_by('-created_at')
+        if obj.requester_id != user.id:
+            base_qs = base_qs.filter(seller=user)
+        return ProductRequestReplySerializer(
+            base_qs, many=True, context=self.context
+        ).data
+
+
+class ProductRequestReplyCreateSerializer(serializers.Serializer):
+    """Input serializer for a seller replying to a ProductRequest."""
+    product_id = serializers.UUIDField()
+    note = serializers.CharField(required=False, allow_blank=True, default='')
+
+
+class ProductRequestStatusUpdateSerializer(serializers.Serializer):
+    """Input serializer for buyer updating a ProductRequest status."""
+    status = serializers.ChoiceField(
+        choices=[('fulfilled', 'Fulfilled'), ('closed', 'Closed')]
+    )
 
