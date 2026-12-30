@@ -94,51 +94,7 @@ CORS_EXPOSE_HEADERS = [
     'x-page-size',
 ]
 
-# Logging
-LOGGING = {
-    'version': 1,
-    'disable_existing_loggers': False,
-    'formatters': {
-        'verbose': {
-            'format': ('[{asctime}] {levelname} {module} '
-                       '{thread:d} - {message}'),
-            'style': '{',
-            'datefmt': '%d-%m-%Y %H:%M:%S'
-        },
-    },
-    'handlers': {
-        'file': {
-            'level': 'INFO',
-            'class': 'logging.handlers.TimedRotatingFileHandler',
-            'filename': os.path.join(LOG_DIR, 'ogamechanic.log'), # noqa
-            'when': 'midnight',
-            'interval': 1,  # daily
-            'backupCount': 7,  # Keep logs for 7 days
-            'formatter': 'verbose',
-        }
-    },
-    'root': {
-        'handlers': ['file'],
-        'level': 'INFO',
-    },
-    'loggers': {
-        'django': {
-            'handlers': ['file'],
-            'level': 'ERROR',
-            'propagate': True,
-        },
-        'django.server': {
-            'handlers': ['file'],
-            'level': 'ERROR',
-            'propagate': True,
-        },
-        'django.request': {
-            'handlers': ['file'],
-            'level': 'ERROR',
-            'propagate': True,
-        },
-    },
-}
+# Logging is configured centrally in ogamechanic.settings.base (Structured JSON + PII scrubbing)
 
 # Email settings
 EMAIL_BACKEND = 'ogamechanic.email_config.CustomEmailBackend'

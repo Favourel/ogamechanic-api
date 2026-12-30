@@ -164,12 +164,10 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
     @database_sync_to_async
     def is_chat_room_participant(self):
-        """Check if user is participant in the chat room"""
-        try:
-            chat_room = ChatRoom.objects.get(id=self.chat_room_id)
-            return chat_room.participants.filter(id=self.user.id).exists()
-        except ChatRoom.DoesNotExist:
-            return False
+        """Check if user is participant in the chat room for their active role"""
+        return ChatRoom.for_user_active_role(
+            self.user, active_only=True
+        ).filter(id=self.chat_room_id).exists()
 
     @database_sync_to_async
     def save_message(self, content, message_type, file_url):
@@ -185,15 +183,26 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
     @database_sync_to_async
     def create_notifications(self, message):
-        """Create notifications for other participants"""
+        """Create role-scoped notifications for other participants"""
         chat_room = message.chat_room
-        other_participants = chat_room.participants.exclude(id=self.user.id)
+        other_participants = (
+            chat_room.participants.exclude(id=self.user.id)
+            .select_related("active_role")
+        )
+        role_map = {
+            rp.user_id: rp.role
+            for rp in chat_room.role_participants.select_related("role").all()
+        }
 
         chat_notifications = []
         for participant in other_participants:
+            participant_role = role_map.get(
+                participant.id, getattr(participant, "active_role", None)
+            )
             chat_notifications.append(ChatNotification(
                 user=participant,
                 chat_room=chat_room,
+                role=participant_role,
                 message=message
             ))
 
@@ -202,13 +211,17 @@ class ChatConsumer(AsyncWebsocketConsumer):
         # Also create standard notifications for the central Notification list
         from users.services import NotificationService
         for participant in other_participants:
+            participant_role = role_map.get(
+                participant.id, getattr(participant, "active_role", None)
+            )
             NotificationService.create_notification(
                 user=participant,
                 title=f"New message from {self.user.first_name or self.user.email}",
                 message=message.content[:100],
                 notification_type='chat',
                 related_object=chat_room,
-                related_object_type='ChatRoom'
+                related_object_type='ChatRoom',
+                role=participant_role,
             )
 
     @database_sync_to_async

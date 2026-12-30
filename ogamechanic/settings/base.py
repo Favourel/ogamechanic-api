@@ -55,6 +55,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'ogamechanic.modules.middleware.NgrokBypassMiddleware',
     'corsheaders.middleware.CorsMiddleware',
+    'ogamechanic.modules.middleware.StructuredRequestLoggingMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -64,9 +65,6 @@ MIDDLEWARE = [
     'allauth.account.middleware.AccountMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    'ogamechanic.modules.middleware.ResponseTimeMiddleware',
-    'ogamechanic.modules.middleware.DatabaseQueryLoggingMiddleware',
-    'ogamechanic.modules.middleware.RequestLoggingMiddleware'
 ]
 
 AUTHENTICATION_BACKENDS = [
@@ -434,4 +432,97 @@ REPAIR_COST_MAX_VARIANCE_PERCENTAGE = int(os.getenv('REPAIR_COST_MAX_VARIANCE_PE
 VEHICLE_DATABASES_API_KEY = os.getenv('VEHICLE_DATABASES_API_KEY', '')
 VIN_REPORT_PRICE_NGN = int(os.getenv('VIN_REPORT_PRICE_NGN', 3000))
 VIN_CACHE_TTL_DAYS = int(os.getenv('VIN_CACHE_TTL_DAYS', 7))
+
+# Structured JSON Logging & Observability
+LOGS_DIR = Path(os.getenv("LOGS_DIR", BASE_DIR / "logs"))
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+LOG_LEVEL = os.getenv("DJANGO_LOG_LEVEL", "INFO").upper()
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "filters": {
+        "skip_static_media": {
+            "()": "ogamechanic.observability.logging.SkipStaticMediaFilter",
+        },
+        "request_context": {
+            "()": "ogamechanic.observability.logging.RequestContextFilter",
+        },
+        "pii_scrubber": {
+            "()": "ogamechanic.observability.logging.SensitiveDataFilter",
+        },
+    },
+    "formatters": {
+        "json": {
+            "()": "ogamechanic.observability.logging.StructuredJsonFormatter",
+            "service_name": "ogamechanic",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "json",
+            "filters": ["skip_static_media", "request_context", "pii_scrubber"],
+        },
+        "file_app": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "filename": str(LOGS_DIR / "ogamechanic.log"),
+            "maxBytes": 10 * 1024 * 1024,
+            "backupCount": 10,
+            "formatter": "json",
+            "filters": ["skip_static_media", "request_context", "pii_scrubber"],
+            "encoding": "utf-8",
+        },
+        "file_http": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "filename": str(LOGS_DIR / "http.log"),
+            "maxBytes": 10 * 1024 * 1024,
+            "backupCount": 10,
+            "formatter": "json",
+            "filters": ["skip_static_media", "request_context", "pii_scrubber"],
+            "encoding": "utf-8",
+        },
+        "file_error": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "filename": str(LOGS_DIR / "error.log"),
+            "maxBytes": 10 * 1024 * 1024,
+            "backupCount": 10,
+            "level": "ERROR",
+            "formatter": "json",
+            "filters": ["request_context", "pii_scrubber"],
+            "encoding": "utf-8",
+        },
+    },
+    "root": {
+        "handlers": ["console", "file_app", "file_error"],
+        "level": LOG_LEVEL,
+    },
+    "loggers": {
+        "ogamechanic.http": {
+            "handlers": ["console", "file_http", "file_error"],
+            "level": LOG_LEVEL,
+            "propagate": False,
+        },
+        "celery": {
+            "handlers": ["console", "file_app", "file_error"],
+            "level": LOG_LEVEL,
+            "propagate": False,
+        },
+        "django": {
+            "handlers": ["console", "file_app", "file_error"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        "django.request": {
+            "handlers": ["console", "file_error"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+        "django.server": {
+            "handlers": ["console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+    },
+}
 

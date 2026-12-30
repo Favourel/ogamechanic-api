@@ -176,24 +176,7 @@ DIDIT_API_KEY = os.getenv('DIDIT_API_KEY', '') # noqa
 DIDIT_API_URL = os.getenv('DIDIT_API_URL', 'https://verification.didit.me') # noqa
 DIDIT_MOCK_SUCCESS = os.getenv('DIDIT_MOCK_SUCCESS', 'False').lower() in ('true', '1', 't') # noqa
 
-LOGGING = {
-    "version": 1,
-    "disable_existing_loggers": False,
-    "handlers": {
-        "console": {"class": "logging.StreamHandler"},
-        "file": {
-            "class": "logging.FileHandler",
-            "filename": "debug.log",
-        },
-    },
-    "loggers": {
-        "drf_yasg": {
-            "handlers": ["console", "file"],
-            "level": "DEBUG",
-            "propagate": True,
-        },
-    },
-}
+# Logging is configured centrally in ogamechanic.settings.base (Structured JSON + PII scrubbing)
 
 # Channel Layers for WebSocket support (development)
 CHANNEL_LAYERS = {

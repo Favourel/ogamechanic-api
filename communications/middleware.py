@@ -30,7 +30,9 @@ def get_user_from_token(token_str):
     try:
         token = AccessToken(token_str)
         user_id = token.get("user_id")
-        user = User.objects.get(id=user_id, is_active=True)
+        user = User.objects.select_related("active_role").get(
+            id=user_id, is_active=True
+        )
         return user
     except (TokenError, User.DoesNotExist, KeyError, ValidationError) as e:
         logger.warning(f"JWTAuthMiddleware: Authentication failed for token. Error: {str(e)}")

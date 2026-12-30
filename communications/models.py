@@ -36,6 +36,65 @@ class ChatRoom(models.Model):
             read_at__isnull=True
         ).count()
 
+    @classmethod
+    def for_user_active_role(cls, user, active_only=True):
+        """
+        Return chat rooms for `user` scoped to `user.active_role`.
+        Excludes rooms where `user` is registered under a different non-null role.
+        """
+        qs = cls.objects.filter(participants=user)
+        if active_only:
+            qs = qs.filter(is_active=True)
+
+        active_role = getattr(user, "active_role", None)
+        if active_role is not None:
+            other_role_room_ids = (
+                ChatRoomParticipant.objects.filter(user=user)
+                .exclude(role=active_role)
+                .exclude(role__isnull=True)
+                .values_list("chat_room_id", flat=True)
+            )
+            qs = qs.exclude(id__in=other_role_room_ids)
+
+        return qs.distinct()
+
+
+class ChatRoomParticipant(models.Model):
+    """
+    Associates a participant in a ChatRoom with the specific Role they are
+    acting under in that conversation.
+    """
+
+    chat_room = models.ForeignKey(
+        ChatRoom,
+        on_delete=models.CASCADE,
+        related_name="role_participants",
+    )
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="chat_room_roles",
+    )
+    role = models.ForeignKey(
+        "users.Role",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="chat_room_participations",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = [("chat_room", "user")]
+        indexes = [
+            models.Index(fields=["user", "role"]),
+            models.Index(fields=["chat_room", "user"]),
+        ]
+
+    def __str__(self):
+        role_name = self.role.name if self.role else "none"
+        return f"{self.user.email} ({role_name}) in {self.chat_room_id}"
+
 
 class Message(models.Model):
     """
@@ -95,6 +154,13 @@ class ChatNotification(models.Model):
     )
     chat_room = models.ForeignKey(
         ChatRoom, on_delete=models.CASCADE, related_name="notifications"
+    )
+    role = models.ForeignKey(
+        "users.Role",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="chat_notifications",
     )
     message = models.ForeignKey(
         Message, on_delete=models.CASCADE, related_name="notifications"
@@ -178,6 +244,14 @@ class SupportConversation(models.Model):
         on_delete=models.CASCADE,
         related_name="support_conversations",
         help_text="The customer who initiated this support chat.",
+    )
+    role = models.ForeignKey(
+        "users.Role",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="support_conversations",
+        help_text="The customer's active role when this support chat was created.",
     )
     assigned_admin = models.ForeignKey(
         User,

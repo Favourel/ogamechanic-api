@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from .models import (
-    ChatRoom, Message, ChatNotification,
+    ChatRoom, ChatRoomParticipant, Message, ChatNotification,
     SupportConversation, SupportMessage,
 )
 from users.serializers import UserSerializer
@@ -46,6 +46,8 @@ class ChatRoomSerializer(serializers.ModelSerializer):
     )
     last_message = serializers.PrimaryKeyRelatedField(read_only=True)
     unread_count = serializers.SerializerMethodField()
+    my_role = serializers.SerializerMethodField()
+    other_participant_role = serializers.SerializerMethodField()
 
     class Meta:
         model = ChatRoom
@@ -53,6 +55,8 @@ class ChatRoomSerializer(serializers.ModelSerializer):
             "id",
             "participants",
             "participant_ids",
+            "my_role",
+            "other_participant_role",
             "created_at",
             "updated_at",
             "is_active",
@@ -60,6 +64,32 @@ class ChatRoomSerializer(serializers.ModelSerializer):
             "unread_count",
         ]
         read_only_fields = ["id", "participants", "created_at", "updated_at"]
+
+    def get_my_role(self, obj):
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return None
+        rp = obj.role_participants.filter(user=request.user).select_related("role").first()
+        if rp and rp.role:
+            return rp.role.name
+        active_role = getattr(request.user, "active_role", None)
+        return active_role.name if active_role else None
+
+    def get_other_participant_role(self, obj):
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return None
+        rp = (
+            obj.role_participants.exclude(user=request.user)
+            .select_related("role")
+            .first()
+        )
+        if rp and rp.role:
+            return rp.role.name
+        other = obj.participants.exclude(id=request.user.id).first()
+        if other and getattr(other, "active_role", None):
+            return other.active_role.name
+        return None
 
     def get_unread_count(self, obj):
         """Get unread count for the current user"""
@@ -70,8 +100,16 @@ class ChatRoomSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         participant_ids = validated_data.pop("participant_ids")
+        participant_roles = self.context.get("participant_roles", {})
         chat_room = ChatRoom.objects.create(**validated_data)
         chat_room.participants.set(participant_ids)
+        for user in chat_room.participants.select_related("active_role").all():
+            role = participant_roles.get(str(user.id), getattr(user, "active_role", None))
+            ChatRoomParticipant.objects.update_or_create(
+                chat_room=chat_room,
+                user=user,
+                defaults={"role": role},
+            )
         return chat_room
 
 
@@ -95,6 +133,8 @@ class ChatRoomListSerializer(serializers.ModelSerializer):
     last_message = serializers.SerializerMethodField()
     unread_count = serializers.SerializerMethodField()
     other_participant = serializers.SerializerMethodField()
+    my_role = serializers.SerializerMethodField()
+    other_participant_role = serializers.SerializerMethodField()
 
     class Meta:
         model = ChatRoom
@@ -102,12 +142,40 @@ class ChatRoomListSerializer(serializers.ModelSerializer):
             "id",
             "participants",
             "other_participant",
+            "my_role",
+            "other_participant_role",
             "created_at",
             "updated_at",
             "is_active",
             "last_message",
             "unread_count",
         ]
+
+    def get_my_role(self, obj):
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return None
+        rp = obj.role_participants.filter(user=request.user).select_related("role").first()
+        if rp and rp.role:
+            return rp.role.name
+        active_role = getattr(request.user, "active_role", None)
+        return active_role.name if active_role else None
+
+    def get_other_participant_role(self, obj):
+        request = self.context.get("request")
+        if not request or not request.user.is_authenticated:
+            return None
+        rp = (
+            obj.role_participants.exclude(user=request.user)
+            .select_related("role")
+            .first()
+        )
+        if rp and rp.role:
+            return rp.role.name
+        other = obj.participants.exclude(id=request.user.id).first()
+        if other and getattr(other, "active_role", None):
+            return other.active_role.name
+        return None
 
     def get_last_message(self, obj):
         """Get last message preview"""

@@ -4,6 +4,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
@@ -41,10 +42,10 @@ class ChatRoomListView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Get chat rooms where user is a participant
-        chat_rooms = ChatRoom.objects.filter(
-            participants=request.user, is_active=True
-        ).prefetch_related("participants", "messages")
+        # Get chat rooms where user is a participant under their active role
+        chat_rooms = ChatRoom.for_user_active_role(
+            request.user, active_only=True
+        ).prefetch_related("participants", "messages", "role_participants__role")
 
         # Apply pagination
         paginator = self.pagination_class()
@@ -76,21 +77,56 @@ class ChatRoomListView(APIView):
             )
 
         # Ensure current user is included in participants
-        participant_ids = data.get("participant_ids", [])
-        if str(request.user.id) not in [str(pid) for pid in participant_ids]:
+        participant_ids = [str(pid) for pid in data.get("participant_ids", [])]
+        if str(request.user.id) not in participant_ids:
             participant_ids.append(str(request.user.id))
 
-        # Check if chat room already exists with these participants
+        # Resolve role for each participant:
+        # - Current user always uses their logged-in active_role
+        # - Other participants use explicit participant_roles / recipient_role if provided, else their active_role
+        from django.contrib.auth import get_user_model
+        from users.models import Role
+        UserModel = get_user_model()
+        raw_role_map = data.get("participant_roles") or {}
+        recipient_role_name = data.get("recipient_role")
+        participant_roles = {}
+        users_by_id = {
+            str(u.id): u
+            for u in UserModel.objects.filter(id__in=participant_ids).select_related("active_role")
+        }
+        for pid in participant_ids:
+            u = users_by_id.get(pid)
+            if not u:
+                continue
+            if u.id == request.user.id:
+                participant_roles[pid] = getattr(request.user, "active_role", None)
+            else:
+                role_name = raw_role_map.get(pid) or recipient_role_name
+                if role_name:
+                    participant_roles[pid] = Role.objects.filter(name=role_name).first()
+                else:
+                    participant_roles[pid] = getattr(u, "active_role", None)
+
+        # Check if chat room already exists with these exact (participant, role) pairs
         existing_room = ChatRoom.objects.filter(
             participants__id__in=participant_ids, is_active=True
-        ).distinct()
+        ).prefetch_related("role_participants").distinct()
 
-        # Filter to rooms that have exactly the same participants
+        requested_participants = set(participant_ids)
         for room in existing_room:
-            room_participants = set(room.participants.values_list("id", flat=True))  # noqa
-            requested_participants = set(participant_ids)
-            if room_participants == requested_participants:
-                serializer = ChatRoomSerializer(room, context={"request": request})  # noqa
+            room_participants = {str(uid) for uid in room.participants.values_list("id", flat=True)}
+            if room_participants != requested_participants:
+                continue
+            room_role_map = {
+                str(rp.user_id): rp.role_id
+                for rp in room.role_participants.all()
+            }
+            if all(
+                room_role_map.get(pid) == (participant_roles[pid].id if participant_roles.get(pid) else None)
+                for pid in requested_participants
+                if pid in participant_roles
+            ):
+                serializer = ChatRoomSerializer(room, context={"request": request})
                 return Response(
                     api_response(
                         message="Chat room already exists.",
@@ -100,9 +136,10 @@ class ChatRoomListView(APIView):
                     status=status.HTTP_200_OK,
                 )
 
-        # Create new chat room
+        # Create new chat room tied to each participant's role
         serializer = ChatRoomSerializer(
-            data={"participant_ids": participant_ids}, context={"request": request}  # noqa
+            data={"participant_ids": participant_ids},
+            context={"request": request, "participant_roles": participant_roles},
         )
 
         if serializer.is_valid():
@@ -141,7 +178,8 @@ class ChatRoomDetailView(APIView):
             )
 
         chat_room = get_object_or_404(
-            ChatRoom, id=chat_room_id, participants=request.user, is_active=True  # noqa
+            ChatRoom.for_user_active_role(request.user, active_only=True),
+            id=chat_room_id,
         )
 
         serializer = ChatRoomSerializer(chat_room, context={"request": request})  # noqa
@@ -175,7 +213,8 @@ class ChatRoomDetailView(APIView):
             )
 
         chat_room = get_object_or_404(
-            ChatRoom, id=chat_room_id, participants=request.user
+            ChatRoom.for_user_active_role(request.user, active_only=False),
+            id=chat_room_id,
         )
 
         # Only allow deactivating the chat room
@@ -222,7 +261,8 @@ class MessageListView(APIView):
 
         # Verify user is participant in chat room
         chat_room = get_object_or_404(
-            ChatRoom, id=chat_room_id, participants=request.user, is_active=True  # noqa
+            ChatRoom.for_user_active_role(request.user, active_only=True),
+            id=chat_room_id,
         )
 
         # Get messages
@@ -259,7 +299,8 @@ class MessageListView(APIView):
 
         # Verify user is participant in chat room
         chat_room = get_object_or_404(
-            ChatRoom, id=chat_room_id, participants=request.user, is_active=True  # noqa
+            ChatRoom.for_user_active_role(request.user, active_only=True),
+            id=chat_room_id,
         )
 
         # Add chat room and sender to data
@@ -320,11 +361,14 @@ class MessageDetailView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        chat_room = get_object_or_404(
+            ChatRoom.for_user_active_role(request.user, active_only=True),
+            id=chat_room_id,
+        )
         message = get_object_or_404(
             Message,
             id=message_id,
-            chat_room_id=chat_room_id,
-            chat_room__participants=request.user,
+            chat_room=chat_room,
             is_deleted=False,
         )
 
@@ -357,10 +401,14 @@ class MessageDetailView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        chat_room = get_object_or_404(
+            ChatRoom.for_user_active_role(request.user, active_only=True),
+            id=chat_room_id,
+        )
         message = get_object_or_404(
             Message,
             id=message_id,
-            chat_room_id=chat_room_id,
+            chat_room=chat_room,
             sender=request.user,
             is_deleted=False,
         )
@@ -391,10 +439,14 @@ class MessageDetailView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        chat_room = get_object_or_404(
+            ChatRoom.for_user_active_role(request.user, active_only=True),
+            id=chat_room_id,
+        )
         message = get_object_or_404(
             Message,
             id=message_id,
-            chat_room_id=chat_room_id,
+            chat_room=chat_room,
             sender=request.user,
             is_deleted=False,
         )
@@ -447,7 +499,8 @@ class MarkMessagesReadView(APIView):
 
         # Verify user is participant in chat room
         chat_room = get_object_or_404(
-            ChatRoom, id=chat_room_id, participants=request.user, is_active=True  # noqa
+            ChatRoom.for_user_active_role(request.user, active_only=True),
+            id=chat_room_id,
         )
 
         # Mark messages as read
@@ -490,6 +543,11 @@ class ChatNotificationListView(APIView):
         notifications = ChatNotification.objects.filter(
             user=request.user
         ).select_related("chat_room", "message", "message__sender")
+        active_role = getattr(request.user, "active_role", None)
+        if active_role:
+            notifications = notifications.filter(
+                Q(role=active_role) | Q(role__isnull=True)
+            )
 
         # Apply pagination
         paginator = self.pagination_class()
@@ -528,17 +586,18 @@ class ChatNotificationListView(APIView):
             )
 
         notification_ids = data.get("notification_ids", [])
+        active_role = getattr(request.user, "active_role", None)
+        base_qs = ChatNotification.objects.filter(user=request.user)
+        if active_role:
+            base_qs = base_qs.filter(Q(role=active_role) | Q(role__isnull=True))
+
         if notification_ids:
             # Mark specific notifications as read
-            notifications = ChatNotification.objects.filter(
-                id__in=notification_ids, user=request.user
-            )
+            notifications = base_qs.filter(id__in=notification_ids)
             updated_count = notifications.update(is_read=True)
         else:
             # Mark all notifications as read
-            notifications = ChatNotification.objects.filter(
-                user=request.user, is_read=False
-            )
+            notifications = base_qs.filter(is_read=False)
             updated_count = notifications.update(is_read=True)
 
         return Response(
@@ -592,6 +651,9 @@ class SupportConversationListView(APIView):
             qs = SupportConversation.objects.all()
         else:
             qs = SupportConversation.objects.filter(customer=request.user)
+            active_role = getattr(request.user, "active_role", None)
+            if active_role:
+                qs = qs.filter(Q(role=active_role) | Q(role__isnull=True))
 
         # Optional status filter
         status_filter = request.query_params.get("status")
@@ -664,6 +726,7 @@ class SupportConversationListView(APIView):
 
         conversation = SupportConversation.objects.create(
             customer=request.user,
+            role=getattr(request.user, "active_role", None),
             subject=vd["subject"],
             priority=vd.get("priority", "medium"),
         )
@@ -743,11 +806,11 @@ class SupportConversationDetailView(APIView):
                 SupportConversation, id=conversation_id
             )
         else:
-            conversation = get_object_or_404(
-                SupportConversation,
-                id=conversation_id,
-                customer=request.user,
-            )
+            qs = SupportConversation.objects.filter(customer=request.user)
+            active_role = getattr(request.user, "active_role", None)
+            if active_role:
+                qs = qs.filter(Q(role=active_role) | Q(role__isnull=True))
+            conversation = get_object_or_404(qs, id=conversation_id)
 
         serializer = SupportConversationSerializer(
             conversation, context={"request": request}
@@ -894,11 +957,11 @@ class SupportMessageListView(APIView):
                 SupportConversation, id=conversation_id
             )
         else:
-            conversation = get_object_or_404(
-                SupportConversation,
-                id=conversation_id,
-                customer=request.user,
-            )
+            qs = SupportConversation.objects.filter(customer=request.user)
+            active_role = getattr(request.user, "active_role", None)
+            if active_role:
+                qs = qs.filter(Q(role=active_role) | Q(role__isnull=True))
+            conversation = get_object_or_404(qs, id=conversation_id)
 
         messages = SupportMessage.objects.filter(
             conversation=conversation,
@@ -951,11 +1014,11 @@ class SupportMessageListView(APIView):
                 SupportConversation, id=conversation_id
             )
         else:
-            conversation = get_object_or_404(
-                SupportConversation,
-                id=conversation_id,
-                customer=request.user,
-            )
+            qs = SupportConversation.objects.filter(customer=request.user)
+            active_role = getattr(request.user, "active_role", None)
+            if active_role:
+                qs = qs.filter(Q(role=active_role) | Q(role__isnull=True))
+            conversation = get_object_or_404(qs, id=conversation_id)
 
         content = data.get("content", "").strip()
         if not content:
@@ -1070,11 +1133,11 @@ class SupportMarkReadView(APIView):
                 SupportConversation, id=conversation_id
             )
         else:
-            conversation = get_object_or_404(
-                SupportConversation,
-                id=conversation_id,
-                customer=request.user,
-            )
+            qs = SupportConversation.objects.filter(customer=request.user)
+            active_role = getattr(request.user, "active_role", None)
+            if active_role:
+                qs = qs.filter(Q(role=active_role) | Q(role__isnull=True))
+            conversation = get_object_or_404(qs, id=conversation_id)
 
         updated = SupportMessage.objects.filter(
             conversation=conversation,

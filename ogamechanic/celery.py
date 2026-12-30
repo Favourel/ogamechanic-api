@@ -1,10 +1,84 @@
+import logging
 import os
-from celery import Celery
-# from celery.schedules import crontab
-from datetime import timedelta # noqa
+import time
+
+from celery import Celery, signals
+from datetime import timedelta  # noqa
 from dotenv import load_dotenv
 
+from ogamechanic.observability.logging import (
+    bind_request_context,
+    clear_request_context,
+    clear_task_context,
+    get_correlation_id,
+    get_request_id,
+    set_task_context,
+)
+
 load_dotenv()  # Load environment variables from .env file
+
+celery_logger = logging.getLogger("celery.observability")
+_task_start_times: dict[str, float] = {}
+
+
+@signals.before_task_publish.connect
+def _propagate_trace_headers_to_celery(headers=None, **kwargs):
+    if headers is None:
+        return
+    rid = get_request_id()
+    cid = get_correlation_id() or rid
+    if rid:
+        headers.setdefault("request_id", rid)
+    if cid:
+        headers.setdefault("correlation_id", cid)
+
+
+@signals.task_prerun.connect
+def _bind_celery_task_context(task_id=None, task=None, **kwargs):
+    req = getattr(task, "request", None)
+    headers = getattr(req, "headers", None) or {}
+    rid = headers.get("request_id") if isinstance(headers, dict) else None
+    cid = (headers.get("correlation_id") if isinstance(headers, dict) else None) or rid
+    task_name = getattr(task, "name", None)
+    bind_request_context(request_id=rid, correlation_id=cid)
+    set_task_context(task_id=task_id, task_name=task_name)
+    if task_id:
+        _task_start_times[task_id] = time.monotonic()
+    celery_logger.info("celery_task_started", extra={"task_id": task_id, "task_name": task_name})
+
+
+@signals.task_postrun.connect
+def _log_celery_task_finished(task_id=None, task=None, state=None, **kwargs):
+    started = _task_start_times.pop(task_id, None) if task_id else None
+    duration_ms = round((time.monotonic() - started) * 1000.0, 2) if started is not None else None
+    celery_logger.info(
+        "celery_task_finished",
+        extra={
+            "task_id": task_id,
+            "task_name": getattr(task, "name", None),
+            "task_state": state,
+            "duration_ms": duration_ms,
+        },
+    )
+    clear_task_context()
+    clear_request_context()
+
+
+@signals.task_failure.connect
+def _log_celery_task_failure(task_id=None, exception=None, sender=None, **kwargs):
+    started = _task_start_times.pop(task_id, None) if task_id else None
+    duration_ms = round((time.monotonic() - started) * 1000.0, 2) if started is not None else None
+    celery_logger.error(
+        "celery_task_failed",
+        extra={
+            "task_id": task_id,
+            "task_name": getattr(sender, "name", None),
+            "duration_ms": duration_ms,
+            "error_type": type(exception).__name__ if exception else None,
+            "error_message": str(exception) if exception else None,
+        },
+        exc_info=exception,
+    )
 
 # Set the default Django settings module for the 'celery' program.
 if os.getenv('env', 'dev') == 'prod':
