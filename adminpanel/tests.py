@@ -483,3 +483,175 @@ class AdminCategoryAndAccountManagementTests(TestCase):
         self.assertEqual(len(data_vehicles["activities"]["vehicles"]), 1)
         self.assertEqual(data_vehicles["activities"]["vehicles"][0]["name"], "2022 Toyota Prado")
 
+
+class AdminProductRequestsAndTokenRefreshTests(TestCase):
+    def setUp(self):
+        from django.urls import reverse
+        from rest_framework.test import APIClient
+        from users.models import MerchantProfile, Role, User
+
+        self.client = APIClient()
+        self.headers = {"HTTP_X_API_KEY": settings.X_API_KEY}
+
+        self.admin_user = User.objects.create_superuser(
+            email="admin_pr@test.com",
+            password="AdminPassword123!",
+            first_name="Admin",
+            last_name="User",
+        )
+        self.admin_user.is_staff = True
+        self.admin_user.save()
+
+        self.buyer = User.objects.create_user(
+            email="buyer_pr@test.com",
+            password="Password123!",
+            first_name="Buyer",
+            last_name="One",
+            phone_number="08040000001",
+        )
+        self.merchant_role, _ = Role.objects.get_or_create(
+            name=Role.MERCHANT, defaults={"description": "Merchant"}
+        )
+        self.merchant = User.objects.create_user(
+            email="merchant_pr@test.com",
+            password="Password123!",
+            first_name="Seller",
+            last_name="One",
+            phone_number="08040000002",
+        )
+        self.merchant.roles.add(self.merchant_role)
+        MerchantProfile.objects.create(
+            user=self.merchant,
+            store_name="Lagos Auto Hub",
+            cac_number="CAC-PR-1",
+            is_approved=True,
+            is_active=True,
+        )
+
+    def test_staff_token_refresh(self):
+        from django.urls import reverse
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        url = reverse("adminpanel:admin-token-refresh")
+
+        # Staff refresh token succeeds
+        staff_refresh = str(RefreshToken.for_user(self.admin_user))
+        res = self.client.post(
+            url,
+            data={"refresh": staff_refresh},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        body = res.json()
+        self.assertTrue(body["status"])
+        self.assertIn("access", body["data"])
+
+        # Non-staff user refresh token is rejected with 403
+        buyer_refresh = str(RefreshToken.for_user(self.buyer))
+        res_non_staff = self.client.post(
+            url,
+            data={"refresh": buyer_refresh},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_non_staff.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Invalid refresh token returns 401
+        res_invalid = self.client.post(
+            url,
+            data={"refresh": "not-a-valid-token"},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_invalid.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_admin_product_requests_list_detail_and_moderate(self):
+        from decimal import Decimal
+        from django.urls import reverse
+        from products.models import (
+            Category,
+            Product,
+            ProductRequest,
+            ProductRequestReply,
+        )
+        from users.models import Notification
+
+        cat = Category.objects.create(name="Engine Parts")
+        pr = ProductRequest.objects.create(
+            requester=self.buyer,
+            title="2019 Camry Alternator",
+            description="Need original Denso alternator",
+            category=cat,
+            budget_min=Decimal("40000.00"),
+            budget_max=Decimal("70000.00"),
+            location_state="Lagos",
+        )
+        prod = Product.objects.create(
+            merchant=self.merchant,
+            category=cat,
+            name="Denso Alternator 2019 Camry",
+            price=Decimal("55000.00"),
+            stock=3,
+            is_active=True,
+        )
+        ProductRequestReply.objects.create(
+            product_request=pr,
+            seller=self.merchant,
+            product=prod,
+            note="Original Denso available",
+        )
+
+        # Non-staff forbidden
+        self.client.force_authenticate(user=self.buyer)
+        list_url = reverse("adminpanel:admin-product-request-list")
+        self.assertEqual(
+            self.client.get(list_url, **self.headers).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Staff list with filters
+        self.client.force_authenticate(user=self.admin_user)
+        res_list = self.client.get(
+            f"{list_url}?status=open&category={cat.id}&search=Camry&limit=20&offset=0",
+            **self.headers,
+        )
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        list_data = res_list.json()["data"]
+        self.assertEqual(list_data["total_count"], 1)
+        item = list_data["results"][0]
+        self.assertEqual(item["id"], str(pr.id))
+        self.assertEqual(item["buyer"]["email"], self.buyer.email)
+        self.assertEqual(item["offers_count"], 1)
+        self.assertEqual(item["location"], "Lagos")
+
+        # Detail with offers
+        detail_url = reverse(
+            "adminpanel:admin-product-request-detail", kwargs={"request_id": pr.id}
+        )
+        res_detail = self.client.get(detail_url, **self.headers)
+        self.assertEqual(res_detail.status_code, status.HTTP_200_OK)
+        detail_data = res_detail.json()["data"]
+        self.assertEqual(len(detail_data["offers"]), 1)
+        self.assertEqual(detail_data["offers"][0]["merchant_name"], "Lagos Auto Hub")
+        self.assertEqual(detail_data["offers"][0]["price"], "55000.00")
+
+        # Moderate / close with reason
+        res_patch = self.client.patch(
+            detail_url,
+            data={"status": "closed", "reason": "Duplicate spam request"},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_patch.json()["data"]["status"], "closed")
+        pr.refresh_from_db()
+        self.assertEqual(pr.status, "closed")
+        self.assertTrue(
+            Notification.objects.filter(
+                user=self.buyer,
+                related_object_type="ProductRequest",
+                related_object_id=pr.id,
+            ).exists()
+        )
+

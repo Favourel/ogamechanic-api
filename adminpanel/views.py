@@ -9972,3 +9972,411 @@ class DetailPendingKYCView(APIView):
                 },
             )
         )
+
+
+class AdminTokenRefreshView(APIView):
+    """
+    Refresh JWT access token for staff/admin users.
+    Accepts `{ "refresh": "<token>" }` (or `{ "requestType": "inbound", "data": { "refresh": "<token>" } }`).
+    """
+
+    permission_classes = [AllowAny]
+
+    @swagger_auto_schema(
+        operation_description="Refresh JWT token for staff/admin users",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            required=["refresh"],
+            properties={
+                "refresh": openapi.Schema(
+                    type=openapi.TYPE_STRING, description="JWT refresh token"
+                ),
+            },
+        ),
+        responses={
+            200: openapi.Response(description="Token refreshed successfully"),
+            400: "Bad Request",
+            401: "Invalid or expired refresh token",
+            403: "Not authorized - Staff access required",
+        },
+    )
+    def post(self, request):
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_data = request.data
+        if (
+            isinstance(raw_data, dict)
+            and "requestType" in raw_data
+            and isinstance(raw_data.get("data"), dict)
+        ):
+            payload = raw_data["data"]
+        else:
+            payload = raw_data
+
+        refresh_token_str = payload.get("refresh") if isinstance(payload, dict) else None
+        if not refresh_token_str:
+            return Response(
+                api_response(message="Refresh token is required", status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        from rest_framework_simplejwt.exceptions import TokenError
+        from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        try:
+            token_obj = RefreshToken(refresh_token_str)
+            user_id = token_obj.get("user_id")
+            staff_user = User.objects.filter(id=user_id, is_active=True).first()
+            if not staff_user or not (staff_user.is_staff or staff_user.is_superuser):
+                return Response(
+                    api_response(
+                        message="Access denied. Staff privileges required.",
+                        status=False,
+                    ),
+                    status=http_status.HTTP_403_FORBIDDEN,
+                )
+
+            serializer = TokenRefreshSerializer(data={"refresh": refresh_token_str})
+            serializer.is_valid(raise_exception=True)
+        except TokenError:
+            return Response(
+                api_response(message="Invalid or expired refresh token", status=False),
+                status=http_status.HTTP_401_UNAUTHORIZED,
+            )
+        except Exception:
+            return Response(
+                api_response(message="Invalid or expired refresh token", status=False),
+                status=http_status.HTTP_401_UNAUTHORIZED,
+            )
+
+        return Response(
+            api_response(
+                message="Token refreshed successfully",
+                status=True,
+                data=serializer.validated_data,
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+def _serialize_admin_product_request(pr, request=None, include_offers=False):
+    """Serialize a ProductRequest for the Admin Dashboard."""
+    from products.serializers import _build_abs_image_url
+
+    buyer = pr.requester
+    ref_images = []
+    for img in pr.images.all():
+        url = _build_abs_image_url(img.image, request=request)
+        if url:
+            ref_images.append(url)
+    if pr.reference_images:
+        ref_images.extend(pr.reference_images)
+
+    effective_status = (
+        "expired"
+        if pr.status == "open" and pr.expires_at <= timezone.now()
+        else pr.status
+    )
+
+    offers_count = getattr(pr, "offers_count_val", None)
+    if offers_count is None:
+        offers_count = pr.replies.count()
+
+    data = {
+        "id": str(pr.id),
+        "title": pr.title,
+        "description": pr.description,
+        "category": (
+            {"id": pr.category.id, "name": pr.category.name}
+            if pr.category
+            else None
+        ),
+        "vehicle_make": pr.vehicle_make,
+        "vehicle_model": pr.vehicle_model,
+        "vehicle_year": pr.vehicle_year,
+        "vehicle_vin": pr.vehicle_vin,
+        "condition": pr.condition,
+        "budget_min": str(pr.budget_min) if pr.budget_min is not None else None,
+        "budget_max": str(pr.budget_max) if pr.budget_max is not None else None,
+        "status": effective_status,
+        "location": pr.location_state,
+        "location_state": pr.location_state,
+        "reference_images": ref_images,
+        "buyer": {
+            "id": str(buyer.id),
+            "first_name": buyer.first_name,
+            "last_name": buyer.last_name,
+            "email": buyer.email,
+            "phone_number": buyer.phone_number,
+        },
+        "offers_count": offers_count,
+        "expires_at": pr.expires_at.isoformat() if pr.expires_at else None,
+        "created_at": pr.created_at.isoformat() if pr.created_at else None,
+        "updated_at": pr.updated_at.isoformat() if pr.updated_at else None,
+    }
+
+    if include_offers:
+        offers = []
+        replies = (
+            pr.replies.select_related("seller", "seller__merchant_profile", "product")
+            .order_by("-created_at")
+        )
+        for reply in replies:
+            seller = reply.seller
+            mp = getattr(seller, "merchant_profile", None)
+            merchant_name = (
+                mp.store_name
+                if mp and mp.store_name
+                else (seller.get_full_name() or seller.email)
+            )
+            offers.append({
+                "id": str(reply.id),
+                "merchant_name": merchant_name,
+                "merchant_user_id": str(seller.id),
+                "product_id": str(reply.product_id),
+                "product_name": reply.product.name,
+                "price": str(reply.product.price),
+                "message": reply.note,
+                "status": "active" if reply.product.is_active else "inactive",
+                "created_at": reply.created_at.isoformat() if reply.created_at else None,
+            })
+        data["offers"] = offers
+
+    return data
+
+
+class AdminProductRequestListView(APIView):
+    """
+    GET /api/v1/admin/management/product-requests/
+    List, filter, and search buyer Product Requests for the Admin Dashboard.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_description="List buyer product requests for admin moderation",
+        manual_parameters=[
+            openapi.Parameter("status", openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter("category", openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter("search", openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter("limit", openapi.IN_QUERY, type=openapi.TYPE_INTEGER, default=20),
+            openapi.Parameter("offset", openapi.IN_QUERY, type=openapi.TYPE_INTEGER, default=0),
+        ],
+        responses={200: openapi.Response("Product requests list")},
+    )
+    def get(self, request):
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        from django.db.models import Count
+        from products.models import ProductRequest
+
+        try:
+            limit = min(max(int(request.query_params.get("limit", 20)), 1), 100)
+            offset = max(int(request.query_params.get("offset", 0)), 0)
+        except (ValueError, TypeError):
+            return Response(
+                api_response(message="Invalid limit or offset.", status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        queryset = (
+            ProductRequest.objects.select_related("category", "requester")
+            .prefetch_related("images")
+            .annotate(offers_count_val=Count("replies", distinct=True))
+            .order_by("-created_at")
+        )
+
+        req_status = request.query_params.get("status")
+        if req_status:
+            req_status = req_status.strip().lower()
+            now = timezone.now()
+            if req_status == "open":
+                queryset = queryset.filter(status="open", expires_at__gt=now)
+            elif req_status == "expired":
+                queryset = queryset.filter(
+                    Q(status="expired") | Q(status="open", expires_at__lte=now)
+                )
+            elif req_status in ("fulfilled", "closed"):
+                queryset = queryset.filter(status=req_status)
+            else:
+                return Response(
+                    api_response(
+                        message="Invalid status filter. Use: open, fulfilled, closed, or expired.",
+                        status=False,
+                    ),
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+
+        category = request.query_params.get("category")
+        if category:
+            cat_val = category.strip()
+            if cat_val.isdigit():
+                cat_id = int(cat_val)
+                queryset = queryset.filter(
+                    Q(category_id=cat_id) | Q(category__parent_category_id=cat_id)
+                )
+            else:
+                queryset = queryset.filter(category__name__icontains=cat_val)
+
+        search = request.query_params.get("search")
+        if search:
+            s = search.strip()
+            queryset = queryset.filter(
+                Q(title__icontains=s)
+                | Q(description__icontains=s)
+                | Q(vehicle_make__icontains=s)
+                | Q(vehicle_model__icontains=s)
+                | Q(vehicle_vin__icontains=s)
+                | Q(location_state__icontains=s)
+                | Q(requester__email__icontains=s)
+                | Q(requester__first_name__icontains=s)
+                | Q(requester__last_name__icontains=s)
+            )
+
+        total_count = queryset.count()
+        items = [
+            _serialize_admin_product_request(pr, request=request, include_offers=False)
+            for pr in queryset[offset : offset + limit]
+        ]
+
+        return Response(
+            api_response(
+                message="Product requests retrieved successfully",
+                status=True,
+                data={
+                    "total_count": total_count,
+                    "limit": limit,
+                    "offset": offset,
+                    "results": items,
+                },
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+class AdminProductRequestDetailView(APIView):
+    """
+    GET   /api/v1/admin/management/product-requests/{id}/
+    PATCH /api/v1/admin/management/product-requests/{id}/
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_description="Get product request details and seller offers",
+        responses={200: openapi.Response("Product request detail")},
+    )
+    def get(self, request, request_id):
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        from django.shortcuts import get_object_or_404
+        from products.models import ProductRequest
+
+        pr = get_object_or_404(
+            ProductRequest.objects.select_related("category", "requester").prefetch_related("images"),
+            id=request_id,
+        )
+        return Response(
+            api_response(
+                message="Product request details retrieved successfully",
+                status=True,
+                data=_serialize_admin_product_request(pr, request=request, include_offers=True),
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+    @swagger_auto_schema(
+        operation_description="Moderate or update status of a product request",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            required=["status"],
+            properties={
+                "status": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="open, fulfilled, closed, or expired",
+                ),
+                "reason": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="Optional moderation reason",
+                ),
+            },
+        ),
+        responses={200: openapi.Response("Product request updated")},
+    )
+    def patch(self, request, request_id):
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_data = request.data
+        if (
+            isinstance(raw_data, dict)
+            and "requestType" in raw_data
+            and isinstance(raw_data.get("data"), dict)
+        ):
+            payload = raw_data["data"]
+        else:
+            payload = raw_data
+
+        new_status = payload.get("status") if isinstance(payload, dict) else None
+        reason = (payload.get("reason") or "").strip() if isinstance(payload, dict) else ""
+
+        if new_status not in ("open", "fulfilled", "closed", "expired"):
+            return Response(
+                api_response(
+                    message="Invalid status. Allowed values: open, fulfilled, closed, expired.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        from django.shortcuts import get_object_or_404
+        from products.models import ProductRequest
+
+        pr = get_object_or_404(
+            ProductRequest.objects.select_related("category", "requester").prefetch_related("images"),
+            id=request_id,
+        )
+        pr.status = new_status
+        pr.save(update_fields=["status", "updated_at"])
+
+        if new_status == "closed" and reason:
+            try:
+                NotificationService.create_notification(
+                    user=pr.requester,
+                    title="Product Request Closed",
+                    message=f'Your product request "{pr.title}" was closed by an admin: {reason}',
+                    notification_type="warning",
+                    related_object=pr,
+                    related_object_type="ProductRequest",
+                )
+            except Exception as exc:
+                logger.warning(f"Failed to send moderation notification: {exc}")
+
+        return Response(
+            api_response(
+                message="Product request updated successfully",
+                status=True,
+                data=_serialize_admin_product_request(pr, request=request, include_offers=True),
+            ),
+            status=http_status.HTTP_200_OK,
+        )

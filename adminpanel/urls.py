@@ -2,6 +2,7 @@ from django.urls import path
 from .views import (
     # Authentication
     AdminLoginView,
+    AdminTokenRefreshView,
     AdminForgotPasswordView,
     AdminResetPasswordView,
     # Management
@@ -53,6 +54,8 @@ from .views import (
     MechanicProviderDetailView,
     DriverProviderDetailView,
     VehicleRentalProviderDetailView,
+    AdminProductRequestListView,
+    AdminProductRequestDetailView,
 )
 
 app_name = 'adminpanel'
@@ -63,6 +66,11 @@ urlpatterns = [
         'authentication/login/staff/',
         AdminLoginView.as_view(),
         name='admin-login'
+    ),
+    path(
+        'authentication/token/refresh/',
+        AdminTokenRefreshView.as_view(),
+        name='admin-token-refresh'
     ),
     path(
         'authentication/forgot-password/staff/',
@@ -313,6 +321,16 @@ urlpatterns = [
         'users/vehicle-rental/<uuid:user_id>/detail/',
         VehicleRentalProviderDetailView.as_view(),
         name='vehicle-rental-provider-detail',
+    ),
+    path(
+        'management/product-requests/',
+        AdminProductRequestListView.as_view(),
+        name='admin-product-request-list',
+    ),
+    path(
+        'management/product-requests/<uuid:request_id>/',
+        AdminProductRequestDetailView.as_view(),
+        name='admin-product-request-detail',
     ),
     # path(
     #     'users/rental/<uuid:user_id>/detail/',
