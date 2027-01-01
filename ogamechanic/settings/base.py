@@ -171,7 +171,7 @@ REST_FRAMEWORK = {
     'APPEND_SLASH': True,
 }
 APPEND_SLASH = True
-SITE_DOMAIN = 'https://ogamechanic.twopikin.com'
+SITE_DOMAIN = 'https://api.ogamechanic.org'
 
 # Swagger settings for drf_yasg
 SWAGGER_SETTINGS = {

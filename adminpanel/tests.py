@@ -655,3 +655,291 @@ class AdminProductRequestsAndTokenRefreshTests(TestCase):
             ).exists()
         )
 
+
+@override_settings(
+    STATICFILES_STORAGE="django.contrib.staticfiles.storage.StaticFilesStorage",
+    WHITENOISE_MANIFEST_STRICT=False,
+    MIDDLEWARE=TEST_MIDDLEWARE,
+)
+class AdminP0P1SpecEndpointsTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.admin_role, _ = Role.objects.get_or_create(
+            name=Role.ADMIN, defaults={"description": "Admin"}
+        )
+        self.primary_role, _ = Role.objects.get_or_create(
+            name=Role.PRIMARY_USER, defaults={"description": "Primary User"}
+        )
+        self.mechanic_role, _ = Role.objects.get_or_create(
+            name=Role.MECHANIC, defaults={"description": "Mechanic"}
+        )
+        self.merchant_role, _ = Role.objects.get_or_create(
+            name=Role.MERCHANT, defaults={"description": "Merchant"}
+        )
+
+        self.admin_user = User.objects.create_superuser(
+            email="dispatch_admin@test.com",
+            password="AdminPassword123!",
+            first_name="Admin",
+            last_name="Dispatch",
+        )
+        self.admin_user.roles.add(self.admin_role)
+        self.admin_user.is_staff = True
+        self.admin_user.save()
+
+        self.customer = User.objects.create_user(
+            email="repair_customer@test.com",
+            password="CustomerPassword123!",
+            first_name="Ada",
+            last_name="Obi",
+            phone_number="08011112222",
+        )
+        self.customer.roles.add(self.primary_role)
+        self.customer.active_role = self.primary_role
+        self.customer.save()
+
+        self.near_mech = User.objects.create_user(
+            email="near_mech@test.com",
+            password="MechPassword123!",
+            first_name="Near",
+            last_name="Fixer",
+            phone_number="08022223333",
+        )
+        self.near_mech.roles.add(self.mechanic_role)
+        self.near_mech_profile = MechanicProfile.objects.create(
+            user=self.near_mech,
+            location="Kubwa, Abuja",
+            lga="Bwari",
+            latitude=Decimal("9.150000"),
+            longitude=Decimal("7.320000"),
+            is_approved=True,
+            is_active=True,
+        )
+
+        self.far_mech = User.objects.create_user(
+            email="far_mech@test.com",
+            password="MechPassword123!",
+            first_name="Far",
+            last_name="Fixer",
+            phone_number="08033334444",
+        )
+        self.far_mech.roles.add(self.mechanic_role)
+        self.far_mech_profile = MechanicProfile.objects.create(
+            user=self.far_mech,
+            location="Victoria Island, Lagos",
+            lga="Eti-Osa",
+            latitude=Decimal("6.428100"),
+            longitude=Decimal("3.421900"),
+            is_approved=True,
+            is_active=True,
+        )
+
+        self.headers = {"HTTP_X_API_KEY": settings.X_API_KEY}
+        self.client.force_authenticate(user=self.admin_user)
+
+    def test_site_domain_is_api_ogamechanic_org(self):
+        self.assertEqual(settings.SITE_DOMAIN, "https://api.ogamechanic.org")
+
+    def test_contact_message_patch_update(self):
+        from users.models import ContactMessage
+
+        msg = ContactMessage.objects.create(
+            first_name="Grace",
+            last_name="Uche",
+            email="grace@example.com",
+            contact_number="08099998888",
+            message="Need help with my order",
+        )
+        url = f"/api/v1/admin/contact/messages/{msg.id}/update/"
+        res = self.client.patch(
+            url,
+            data={"status": "resolved", "is_read": True, "admin_note": "Called customer"},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        msg.refresh_from_db()
+        self.assertEqual(msg.status, "resolved")
+        self.assertTrue(msg.is_read)
+        self.assertEqual(msg.response_notes, "Called customer")
+        self.assertIsNotNone(msg.responded_at)
+
+    def test_self_service_and_admin_account_deletion(self):
+        # Self-service DELETE /api/v1/users/account/
+        temp_user = User.objects.create_user(
+            email="selfdelete@test.com",
+            password="MyPassword123!",
+            first_name="Self",
+            last_name="Delete",
+            phone_number="08055556666",
+        )
+        self.client.force_authenticate(user=temp_user)
+        res = self.client.delete(
+            "/api/v1/users/account/",
+            data={"password": "MyPassword123!", "reason": "No longer needed"},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        temp_user.refresh_from_db()
+        self.assertFalse(temp_user.is_active)
+        self.assertTrue(temp_user.email.startswith("deleted_"))
+        self.assertEqual(temp_user.first_name, "Deleted")
+
+        # Admin POST /api/v1/admin/users/<user_id>/delete/
+        self.client.force_authenticate(user=self.admin_user)
+        res_admin = self.client.post(
+            f"/api/v1/admin/users/{self.customer.id}/delete/",
+            data={"reason": "Email deletion request"},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_admin.status_code, status.HTTP_200_OK)
+        self.customer.refresh_from_db()
+        self.assertFalse(self.customer.is_active)
+        self.assertTrue(self.customer.email.startswith("deleted_"))
+
+    def test_repair_nearby_mechanics_and_admin_dispatch(self):
+        repair = RepairRequest.objects.create(
+            customer=self.customer,
+            service_type="Battery Replacement",
+            vehicle_make="Toyota",
+            vehicle_model="Corolla",
+            vehicle_year=2020,
+            problem_description="Car will not crank",
+            service_address="Kubwa Express, Abuja",
+            service_latitude=Decimal("9.144000"),
+            service_longitude=Decimal("7.314000"),
+            status="pending",
+            otp_code="123456",
+        )
+
+        # Nearby within 20 km -> only near_mech
+        res_near = self.client.get(
+            f"/api/v1/admin/management/repairs/{repair.id}/nearby-mechanics/?radius=20",
+            **self.headers,
+        )
+        self.assertEqual(res_near.status_code, status.HTTP_200_OK)
+        mechs = res_near.json()["data"]["mechanics"]
+        self.assertEqual(len(mechs), 1)
+        self.assertEqual(mechs[0]["user_id"], str(self.near_mech.id))
+        self.assertLessEqual(mechs[0]["distance_km"], 20.0)
+
+        # include_all=true -> returns both sorted nearest first
+        res_all = self.client.get(
+            f"/api/v1/admin/management/repairs/{repair.id}/nearby-mechanics/?include_all=true",
+            **self.headers,
+        )
+        all_mechs = res_all.json()["data"]["mechanics"]
+        self.assertEqual(len(all_mechs), 2)
+        self.assertEqual(all_mechs[0]["user_id"], str(self.near_mech.id))
+
+        # Assign mechanic
+        res_assign = self.client.post(
+            f"/api/v1/admin/management/repairs/{repair.id}/assign-mechanic/",
+            data={
+                "mechanic_id": str(self.near_mech.id),
+                "estimated_cost": 15000,
+                "note": "Dispatched by support",
+            },
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_assign.status_code, status.HTTP_200_OK)
+        repair.refresh_from_db()
+        self.assertEqual(repair.mechanic_id, self.near_mech.id)
+        self.assertEqual(repair.status, "accepted")
+        self.assertEqual(repair.estimated_cost, Decimal("15000.00"))
+
+        # Repair detail GET
+        res_detail = self.client.get(
+            f"/api/v1/admin/management/mechanics/repairs/{repair.id}/",
+            **self.headers,
+        )
+        self.assertEqual(res_detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_detail.json()["data"]["mechanic"]["email"], self.near_mech.email)
+
+    def test_product_is_rental_filter_soft_unlist_and_bulk_status(self):
+        cat = Category.objects.create(name="Vehicles", description="Vehicles")
+        p_sale = Product.objects.create(
+            merchant=self.admin_user,
+            category=cat,
+            name="Brake Pad",
+            price=Decimal("10000.00"),
+            is_rental=False,
+            is_active=True,
+        )
+        p_rental = Product.objects.create(
+            merchant=self.admin_user,
+            category=cat,
+            name="2023 Audi A6 Rental",
+            price=Decimal("50000.00"),
+            is_rental=True,
+            is_active=True,
+        )
+
+        # is_rental=true filter
+        res_rent = self.client.get(
+            "/api/v1/admin/management/ecommerce/?type=product&is_rental=true",
+            **self.headers,
+        )
+        self.assertEqual(res_rent.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_rent.json()["data"]["total_count"], 1)
+        self.assertEqual(res_rent.json()["data"]["products"][0]["id"], str(p_rental.id))
+
+        # Single detail + soft unlist (requires reason)
+        detail_url = f"/api/v1/admin/management/products/{p_sale.id}/"
+        self.assertEqual(self.client.get(detail_url, **self.headers).status_code, 200)
+        res_no_reason = self.client.patch(
+            detail_url, data={"is_active": False}, format="json", **self.headers
+        )
+        self.assertEqual(res_no_reason.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_unlist = self.client.patch(
+            detail_url,
+            data={"is_active": False, "reason": "Prohibited item"},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_unlist.status_code, status.HTTP_200_OK)
+        p_sale.refresh_from_db()
+        self.assertFalse(p_sale.is_active)
+
+        # Bulk restore
+        res_bulk = self.client.post(
+            "/api/v1/admin/management/products/bulk-status/",
+            data={"product_ids": [str(p_sale.id)], "is_active": True},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_bulk.status_code, status.HTTP_200_OK)
+        p_sale.refresh_from_db()
+        self.assertTrue(p_sale.is_active)
+
+    def test_withdrawal_list_and_reject_refund(self):
+        from users.models import Transaction
+
+        wallet = Wallet.objects.create(user=self.near_mech, balance=Decimal("5000.00"))
+        tx = Transaction.objects.create(
+            wallet=wallet,
+            amount=Decimal("20000.00"),
+            transaction_type="withdrawal",
+            reference="WD-TEST-001",
+            status="pending",
+        )
+        res_list = self.client.get("/api/v1/admin/management/withdrawals/?status=pending", **self.headers)
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_list.json()["data"]["total_count"], 1)
+
+        res_reject = self.client.patch(
+            f"/api/v1/admin/management/withdrawals/{tx.id}/",
+            data={"action": "reject", "reason": "Invalid account name"},
+            format="json",
+            **self.headers,
+        )
+        self.assertEqual(res_reject.status_code, status.HTTP_200_OK)
+        tx.refresh_from_db()
+        wallet.refresh_from_db()
+        self.assertEqual(tx.status, "cancelled")
+        self.assertEqual(wallet.balance, Decimal("25000.00"))
+

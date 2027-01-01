@@ -42,6 +42,7 @@ from .views import (
     # Contact Message Management
     ContactMessageListView,
     ContactMessageDetailView,
+    ContactMessageUpdateView,
     EmailSubscriptionListView,
     PrimaryUserProfileSummaryView,
     PrimaryUserMechanicTabView,
@@ -56,6 +57,15 @@ from .views import (
     VehicleRentalProviderDetailView,
     AdminProductRequestListView,
     AdminProductRequestDetailView,
+    AdminUserDeleteView,
+    AdminRepairRequestDetailView,
+    AdminRepairNearbyMechanicsView,
+    AdminRepairAssignMechanicView,
+    AdminProductDetailModerationView,
+    AdminProductBulkStatusView,
+    AdminWithdrawalListView,
+    AdminWithdrawalActionView,
+    AdminRentalBookingListView,
 )
 
 app_name = 'adminpanel'
@@ -252,13 +262,13 @@ urlpatterns = [
         name='contact-messages'
     ),
     path(
-        'contact/messages/<uuid:message_id>/',
+        'contact/messages/<int:message_id>/',
         ContactMessageDetailView.as_view(),
         name='contact-message-detail'
     ),
     path(
-        'contact/messages/<uuid:message_id>/update/',
-        ContactMessageListView.as_view(),
+        'contact/messages/<int:message_id>/update/',
+        ContactMessageUpdateView.as_view(),
         name='contact-message-update'
     ),
     path(
@@ -331,6 +341,56 @@ urlpatterns = [
         'management/product-requests/<uuid:request_id>/',
         AdminProductRequestDetailView.as_view(),
         name='admin-product-request-detail',
+    ),
+    # Admin Account Deletion (App Store / Play Store compliance)
+    path(
+        'users/<uuid:user_id>/delete/',
+        AdminUserDeleteView.as_view(),
+        name='admin-user-delete',
+    ),
+    # Admin Repair Request Detail, Distance-Based Nearby Mechanics & Dispatch
+    path(
+        'management/mechanics/repairs/<uuid:repair_id>/',
+        AdminRepairRequestDetailView.as_view(),
+        name='admin-repair-request-detail',
+    ),
+    path(
+        'management/repairs/<uuid:repair_id>/nearby-mechanics/',
+        AdminRepairNearbyMechanicsView.as_view(),
+        name='admin-repair-nearby-mechanics',
+    ),
+    path(
+        'management/repairs/<uuid:repair_id>/assign-mechanic/',
+        AdminRepairAssignMechanicView.as_view(),
+        name='admin-repair-assign-mechanic',
+    ),
+    # Admin Product Detail & Safe Soft-Moderation (no hard DELETE)
+    path(
+        'management/products/bulk-status/',
+        AdminProductBulkStatusView.as_view(),
+        name='admin-product-bulk-status',
+    ),
+    path(
+        'management/products/<uuid:product_id>/',
+        AdminProductDetailModerationView.as_view(),
+        name='admin-product-detail-moderation',
+    ),
+    # Admin Withdrawals / Payouts Management
+    path(
+        'management/withdrawals/',
+        AdminWithdrawalListView.as_view(),
+        name='admin-withdrawal-list',
+    ),
+    path(
+        'management/withdrawals/<int:withdrawal_id>/',
+        AdminWithdrawalActionView.as_view(),
+        name='admin-withdrawal-action',
+    ),
+    # Admin Global Rental Bookings Oversight
+    path(
+        'management/rentals/bookings/',
+        AdminRentalBookingListView.as_view(),
+        name='admin-rental-booking-list',
     ),
     # path(
     #     'users/rental/<uuid:user_id>/detail/',

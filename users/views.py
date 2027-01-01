@@ -9209,3 +9209,85 @@ class UserVehicleViewSet(viewsets.ModelViewSet):
             ),
             status=http_status.HTTP_200_OK
         )
+
+
+class UserAccountDeleteView(APIView):
+    """
+    DELETE /api/v1/users/account/
+    Self-service account deletion & PII anonymization for App Store / Play Store compliance.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(
+        operation_summary="Delete Current User Account",
+        operation_description=(
+            "Permanently deletes and anonymizes the authenticated user's account, "
+            "clears personal records, deactivates active listings, and revokes tokens."
+        ),
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                "password": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="Current password (optional for Google OAuth users without a password)",
+                ),
+                "reason": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="Optional reason for account deletion",
+                ),
+            },
+        ),
+        responses={
+            200: openapi.Response("Account permanently deleted"),
+            400: "Validation failed or open obligations exist",
+            401: "Unauthorized",
+        },
+    )
+    def delete(self, request):
+        from .account_deletion import (
+            AccountDeletionBlockedError,
+            anonymize_and_delete_user_account,
+        )
+
+        raw_data = request.data if isinstance(request.data, dict) else {}
+        if (
+            "requestType" in raw_data
+            and isinstance(raw_data.get("data"), dict)
+        ):
+            payload = raw_data["data"]
+        else:
+            payload = raw_data
+
+        password = payload.get("password")
+        reason = (payload.get("reason") or "").strip()
+
+        if password and request.user.has_usable_password():
+            if not request.user.check_password(password):
+                return Response(
+                    api_response(
+                        message="Incorrect password. Please verify your password and try again.",
+                        status=False,
+                    ),
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+
+        try:
+            anonymize_and_delete_user_account(
+                request.user,
+                reason=reason,
+                actor=request.user,
+            )
+        except AccountDeletionBlockedError as exc:
+            return Response(
+                api_response(message=str(exc), status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            api_response(
+                message="Your account has been permanently deleted.",
+                status=True,
+            ),
+            status=http_status.HTTP_200_OK,
+        )

@@ -49,6 +49,7 @@ urlpatterns = [
         name='token_refresh'
     ),
     path('logout/', views.LogoutView.as_view(), name='logout'),
+    path('account/', views.UserAccountDeleteView.as_view(), name='delete_account'),
 
     # Password management
     path(
