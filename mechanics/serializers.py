@@ -35,6 +35,39 @@ class RepairProblemResolveSerializer(serializers.ModelSerializer):
         return value
 
 
+import re
+
+
+ADMIN_DISPATCH_PATTERN = re.compile(
+    r"\[Admin Dispatch by ([^\]]+)\](?::\s*(.*))?$"
+)
+
+
+def parse_admin_dispatch_metadata(notes):
+    """Extract admin dispatch attribution from RepairRequest.notes."""
+    if not notes:
+        return {
+            "assigned_by_admin": False,
+            "assigned_by_admin_name": None,
+            "admin_dispatch_note": None,
+        }
+    for line in reversed(str(notes).splitlines()):
+        match = ADMIN_DISPATCH_PATTERN.search(line.strip())
+        if match:
+            actor = match.group(1).strip()
+            note_val = (match.group(2) or "").strip() or None
+            return {
+                "assigned_by_admin": True,
+                "assigned_by_admin_name": actor,
+                "admin_dispatch_note": note_val,
+            }
+    return {
+        "assigned_by_admin": False,
+        "assigned_by_admin_name": None,
+        "admin_dispatch_note": None,
+    }
+
+
 class RepairRequestSerializer(serializers.ModelSerializer):
     customer = UserSerializer(read_only=True)
     mechanic = UserSerializer(read_only=True)
@@ -48,6 +81,9 @@ class RepairRequestSerializer(serializers.ModelSerializer):
     can_accept = serializers.SerializerMethodField()
     max_allowed_cost = serializers.SerializerMethodField()
     approved_resolutions_cost = serializers.SerializerMethodField()
+    assigned_by_admin = serializers.SerializerMethodField()
+    assigned_by_admin_name = serializers.SerializerMethodField()
+    admin_dispatch_note = serializers.SerializerMethodField()
 
     class Meta:
         model = RepairRequest
@@ -85,7 +121,10 @@ class RepairRequestSerializer(serializers.ModelSerializer):
             'payment_reference',
             'paid_at',
             'platform_commission',
-            'net_earnings'
+            'net_earnings',
+            'assigned_by_admin',
+            'assigned_by_admin_name',
+            'admin_dispatch_note',
         ]
         read_only_fields = [
             'id', 'customer', 'mechanic',
@@ -110,8 +149,20 @@ class RepairRequestSerializer(serializers.ModelSerializer):
             'paid_at',
             'platform_commission',
             'net_earnings',
-            'payment_reference'
+            'payment_reference',
+            'assigned_by_admin',
+            'assigned_by_admin_name',
+            'admin_dispatch_note',
         ]
+
+    def get_assigned_by_admin(self, obj):
+        return parse_admin_dispatch_metadata(obj.notes)["assigned_by_admin"]
+
+    def get_assigned_by_admin_name(self, obj):
+        return parse_admin_dispatch_metadata(obj.notes)["assigned_by_admin_name"]
+
+    def get_admin_dispatch_note(self, obj):
+        return parse_admin_dispatch_metadata(obj.notes)["admin_dispatch_note"]
 
     def get_can_accept(self, obj):
         """Check if current user (mechanic) can accept this request"""
@@ -355,6 +406,9 @@ class RepairRequestListSerializer(serializers.ModelSerializer):
     service_categories = serializers.PrimaryKeyRelatedField(many=True, read_only=True)
     max_allowed_cost = serializers.SerializerMethodField()
     approved_resolutions_cost = serializers.SerializerMethodField()
+    assigned_by_admin = serializers.SerializerMethodField()
+    assigned_by_admin_name = serializers.SerializerMethodField()
+    admin_dispatch_note = serializers.SerializerMethodField()
 
     class Meta:
         model = RepairRequest
@@ -404,7 +458,19 @@ class RepairRequestListSerializer(serializers.ModelSerializer):
             'paid_at',
             'platform_commission',
             'net_earnings',
+            'assigned_by_admin',
+            'assigned_by_admin_name',
+            'admin_dispatch_note',
         ]
+
+    def get_assigned_by_admin(self, obj):
+        return parse_admin_dispatch_metadata(obj.notes)["assigned_by_admin"]
+
+    def get_assigned_by_admin_name(self, obj):
+        return parse_admin_dispatch_metadata(obj.notes)["assigned_by_admin_name"]
+
+    def get_admin_dispatch_note(self, obj):
+        return parse_admin_dispatch_metadata(obj.notes)["admin_dispatch_note"]
 
     def get_max_allowed_cost(self, obj):
         return obj.get_max_allowed_cost()

@@ -988,27 +988,38 @@ class AccountManagementView(APIView):
 
         transactions_data = []
         for transaction in transactions:
+            wallet = transaction.wallet
+            wallet_user = wallet.user if wallet else None
+            wallet_payload = (
+                {
+                    "id": str(wallet.id),
+                    "user": (
+                        {
+                            "id": str(wallet_user.id),
+                            "email": wallet_user.email,
+                            "name": f"{wallet_user.first_name} {wallet_user.last_name}".strip(),
+                        }
+                        if wallet_user
+                        else None
+                    ),
+                    "balance": float(wallet.balance or 0),
+                }
+                if wallet
+                else None
+            )
             transactions_data.append(
                 {
                     "id": str(transaction.id),
-                    "wallet": {
-                        "id": str(transaction.wallet.id),
-                        "user": {
-                            "id": str(transaction.wallet.user.id),
-                            "email": transaction.wallet.user.email,
-                            "name": f"{transaction.wallet.user.first_name} {transaction.wallet.user.last_name}",
-                        },
-                        "balance": float(transaction.wallet.balance),
-                    },
-                    "amount": float(transaction.amount),
+                    "wallet": wallet_payload,
+                    "amount": float(transaction.amount or 0),
                     "transaction_type": transaction.transaction_type,
                     "reference": transaction.reference,
                     "description": transaction.description,
                     "status": transaction.status,
-                    "fee": float(transaction.fee),
+                    "fee": float(transaction.fee or 0),
                     "metadata": transaction.metadata,
-                    "created_at": transaction.created_at.isoformat(),
-                    "updated_at": transaction.updated_at.isoformat(),
+                    "created_at": transaction.created_at.isoformat() if transaction.created_at else None,
+                    "updated_at": transaction.updated_at.isoformat() if transaction.updated_at else None,
                 }
             )
 
@@ -10616,7 +10627,12 @@ class AdminUserDeleteView(APIView):
 def _serialize_admin_repair_detail(repair, request=None):
     """Build a rich, refresh-safe repair request payload for the Admin Dashboard."""
     from mechanics.models import ServiceType, VehicleMake
-    from mechanics.serializers import RepairProblemResolveSerializer
+    from mechanics.serializers import (
+        RepairProblemResolveSerializer,
+        parse_admin_dispatch_metadata,
+    )
+
+    dispatch_meta = parse_admin_dispatch_metadata(repair.notes)
 
     service_type_name = repair.service_type
     if service_type_name and str(service_type_name).isdigit():
@@ -10671,6 +10687,9 @@ def _serialize_admin_repair_detail(repair, request=None):
         "vehicle_registration": repair.vehicle_registration,
         "problem_description": repair.problem_description,
         "notes": repair.notes,
+        "assigned_by_admin": dispatch_meta["assigned_by_admin"],
+        "assigned_by_admin_name": dispatch_meta["assigned_by_admin_name"],
+        "admin_dispatch_note": dispatch_meta["admin_dispatch_note"],
         "service_address": repair.service_address,
         "service_latitude": (
             float(repair.service_latitude)
@@ -11186,13 +11205,21 @@ class AdminRepairAssignMechanicView(APIView):
 
         note = (payload.get("note") or "").strip()
 
-        # Assign (or reassign) mechanic
+        # Assign (or reassign) mechanic and always record admin dispatch attribution
         repair.mechanic = mechanic_user
         repair.status = "accepted"
         repair.accepted_at = timezone.now()
-        if note:
-            prefix = f"[Admin Dispatch by {request.user.email}]: {note}"
-            repair.notes = f"{repair.notes}\n{prefix}".strip() if repair.notes else prefix
+        admin_label = request.user.get_full_name() or request.user.email
+        dispatch_line = (
+            f"[Admin Dispatch by {admin_label}]: {note}"
+            if note
+            else f"[Admin Dispatch by {admin_label}]"
+        )
+        repair.notes = (
+            f"{repair.notes}\n{dispatch_line}".strip()
+            if repair.notes
+            else dispatch_line
+        )
         repair.save()
         repair.notified_mechanics.add(mechanic_user)
 
@@ -11261,6 +11288,9 @@ class AdminRepairAssignMechanicView(APIView):
                     "accepted_at": (
                         repair.accepted_at.isoformat() if repair.accepted_at else None
                     ),
+                    "assigned_by_admin": True,
+                    "assigned_by_admin_name": admin_label,
+                    "admin_dispatch_note": note or None,
                     "mechanic": {
                         "id": str(mechanic_user.id),
                         "first_name": mechanic_user.first_name,
