@@ -439,6 +439,12 @@ class EcommerceManagementView(APIView):
                 description="Filter by status (for orders)",
                 type=openapi.TYPE_STRING,
             ),
+            openapi.Parameter(
+                "is_rental",
+                openapi.IN_QUERY,
+                description="Filter products by rental flag (true or false, for type=product)",
+                type=openapi.TYPE_BOOLEAN,
+            ),
         ],
         responses={200: openapi.Response("Ecommerce data")},
     )
@@ -455,6 +461,7 @@ class EcommerceManagementView(APIView):
         offset = int(request.query_params.get("offset", 0))
         search = request.query_params.get("search", "")
         status_filter = request.query_params.get("status", "")
+        is_rental_param = request.query_params.get("is_rental")
 
         if not data_type:
             return Response(
@@ -466,7 +473,7 @@ class EcommerceManagementView(APIView):
             )
 
         if data_type == "product":
-            return self._get_products(limit, offset, search)
+            return self._get_products(limit, offset, search, is_rental_param, request=request)
         elif data_type == "order":
             return self._get_orders(limit, offset, search, status_filter)
         elif data_type == "customer":
@@ -482,12 +489,19 @@ class EcommerceManagementView(APIView):
                 status=http_status.HTTP_400_BAD_REQUEST,
             )
 
-    def _get_products(self, limit, offset, search):
-        """Get products with optional search"""
+    def _get_products(self, limit, offset, search, is_rental_param=None, request=None):
+        """Get products with optional search and is_rental filter"""
         from products.models import Product
         from products.serializers import ProductSerializer
 
         queryset = Product.objects.all()
+
+        if is_rental_param is not None and str(is_rental_param).strip() != "":
+            normalized = str(is_rental_param).strip().lower()
+            if normalized in ("true", "1", "yes"):
+                queryset = queryset.filter(is_rental=True)
+            elif normalized in ("false", "0", "no"):
+                queryset = queryset.filter(is_rental=False)
 
         if search:
             queryset = queryset.filter(
@@ -501,7 +515,11 @@ class EcommerceManagementView(APIView):
             offset: offset + limit
         ]  # noqa
 
-        serializer = ProductSerializer(products, many=True)
+        serializer = ProductSerializer(
+            products,
+            many=True,
+            context={"request": request} if request is not None else {},
+        )
 
         return Response(
             api_response(
@@ -6961,10 +6979,10 @@ class ContactMessageListView(APIView):
 
 class ContactMessageDetailView(APIView):
     """
-    API endpoint for admins to view and update individual contact messages
+    API endpoint for admins to view individual contact messages
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminUser]
 
     @swagger_auto_schema(
         operation_summary="Get Contact Message Details",
@@ -6987,7 +7005,7 @@ class ContactMessageDetailView(APIView):
 
         try:
             message = ContactMessage.objects.get(id=message_id)
-        except ContactMessage.DoesNotExist:
+        except (ContactMessage.DoesNotExist, ValueError):
             return Response(
                 api_response(
                     message="Contact message not found", status=False),
@@ -6997,7 +7015,7 @@ class ContactMessageDetailView(APIView):
         # Mark as read if not already read
         if not message.is_read:
             message.is_read = True
-            message.save()
+            message.save(update_fields=["is_read", "updated_at"])
 
         serializer = ContactMessageSerializer(message)
         return Response(
@@ -7006,6 +7024,124 @@ class ContactMessageDetailView(APIView):
                 status=True,
                 data=serializer.data,
             )
+        )
+
+
+class ContactMessageUpdateView(APIView):
+    """
+    PATCH/PUT /api/v1/admin/contact/messages/<message_id>/update/
+    Update a contact message's status, read state, or admin response note.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="Update Contact Message",
+        operation_description="Update contact message status, read state, and admin response note.",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                "status": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    enum=["pending", "in_progress", "resolved", "closed"],
+                ),
+                "is_read": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+                "admin_note": openapi.Schema(type=openapi.TYPE_STRING),
+                "response_notes": openapi.Schema(type=openapi.TYPE_STRING),
+            },
+        ),
+        responses={
+            200: openapi.Response("Contact message updated", ContactMessageSerializer),
+            400: "Bad Request",
+            404: "Not Found",
+            401: "Unauthorized",
+        },
+    )
+    def patch(self, request, message_id):
+        return self._update_message(request, message_id)
+
+    @swagger_auto_schema(
+        operation_summary="Update Contact Message (PUT)",
+        request_body=ContactMessageAdminSerializer,
+        responses={
+            200: openapi.Response("Contact message updated", ContactMessageSerializer),
+            400: "Bad Request",
+            404: "Not Found",
+        },
+    )
+    def put(self, request, message_id):
+        return self._update_message(request, message_id)
+
+    def _update_message(self, request, message_id):
+        from users.models import ContactMessage
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            message = ContactMessage.objects.get(id=message_id)
+        except (ContactMessage.DoesNotExist, ValueError):
+            return Response(
+                api_response(message="Contact message not found", status=False),
+                status=http_status.HTTP_404_NOT_FOUND,
+            )
+
+        raw_data = request.data
+        if (
+            isinstance(raw_data, dict)
+            and "requestType" in raw_data
+            and isinstance(raw_data.get("data"), dict)
+        ):
+            payload = dict(raw_data["data"])
+        elif isinstance(raw_data, dict):
+            payload = dict(raw_data)
+        else:
+            payload = {}
+
+        # Map `admin_note` alias to `response_notes`
+        if "admin_note" in payload and "response_notes" not in payload:
+            payload["response_notes"] = payload.pop("admin_note")
+
+        serializer = ContactMessageAdminSerializer(
+            message,
+            data=payload,
+            partial=True,
+        )
+        if not serializer.is_valid():
+            return Response(
+                api_response(
+                    message="Validation failed",
+                    status=False,
+                    data=serializer.errors,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        updated_message = serializer.save()
+        if (
+            updated_message.status in ("resolved", "closed")
+            and not updated_message.responded_at
+        ):
+            updated_message.responded_at = timezone.now()
+            updated_message.save(update_fields=["responded_at", "updated_at"])
+
+        logger.info(
+            f"Contact message {message_id} updated to '{updated_message.status}' by {request.user.email}"
+        )
+
+        serialized = ContactMessageSerializer(updated_message).data
+        serialized["admin_note"] = updated_message.response_notes
+        return Response(
+            api_response(
+                message="Contact message updated successfully",
+                status=True,
+                data=serialized,
+            ),
+            status=http_status.HTTP_200_OK,
         )
 
 
@@ -10377,6 +10513,1404 @@ class AdminProductRequestDetailView(APIView):
                 message="Product request updated successfully",
                 status=True,
                 data=_serialize_admin_product_request(pr, request=request, include_offers=True),
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+def _extract_admin_payload(request):
+    """Unwrap either raw JSON dict or `{requestType: 'inbound', data: {...}}`."""
+    raw_data = request.data
+    if (
+        isinstance(raw_data, dict)
+        and "requestType" in raw_data
+        and isinstance(raw_data.get("data"), dict)
+    ):
+        return raw_data["data"]
+    return raw_data if isinstance(raw_data, dict) else {}
+
+
+class AdminUserDeleteView(APIView):
+    """
+    POST /api/v1/admin/users/<user_id>/delete/
+    Admin-initiated account deletion & PII anonymization (App Store / Play Store compliance).
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="Admin Delete & Anonymize User Account",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                "reason": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="Audit reason for deleting this user account",
+                ),
+            },
+        ),
+        responses={
+            200: openapi.Response("User account permanently deleted"),
+            400: "Bad Request / Blocked by open obligations",
+            403: "Forbidden",
+            404: "User not found",
+        },
+    )
+    def post(self, request, user_id):
+        from django.shortcuts import get_object_or_404
+        from users.account_deletion import (
+            AccountDeletionBlockedError,
+            anonymize_and_delete_user_account,
+        )
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        target_user = get_object_or_404(User, id=user_id)
+        if target_user.id == request.user.id:
+            return Response(
+                api_response(
+                    message="Admins cannot delete their own account from this endpoint.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        if target_user.is_superuser and not request.user.is_superuser:
+            return Response(
+                api_response(
+                    message="Only a superuser can delete another superuser account.",
+                    status=False,
+                ),
+                status=http_status.HTTP_403_FORBIDDEN,
+            )
+
+        payload = _extract_admin_payload(request)
+        reason = (payload.get("reason") or "").strip()
+
+        try:
+            result = anonymize_and_delete_user_account(
+                target_user,
+                reason=reason,
+                actor=request.user,
+            )
+        except AccountDeletionBlockedError as exc:
+            return Response(
+                api_response(message=str(exc), status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            api_response(
+                message="User account has been permanently deleted and anonymized.",
+                status=True,
+                data=result,
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+def _serialize_admin_repair_detail(repair, request=None):
+    """Build a rich, refresh-safe repair request payload for the Admin Dashboard."""
+    from mechanics.models import ServiceType, VehicleMake
+    from mechanics.serializers import RepairProblemResolveSerializer
+
+    service_type_name = repair.service_type
+    if service_type_name and str(service_type_name).isdigit():
+        st = ServiceType.objects.filter(id=int(service_type_name)).first()
+        if st:
+            service_type_name = st.name
+    elif not service_type_name:
+        cat_names = list(repair.service_categories.values_list("name", flat=True))
+        if cat_names:
+            service_type_name = ", ".join(cat_names)
+
+    vehicle_make_name = repair.vehicle_make
+    if vehicle_make_name and str(vehicle_make_name).isdigit():
+        vm = VehicleMake.objects.filter(id=int(vehicle_make_name)).first()
+        if vm:
+            vehicle_make_name = vm.name
+
+    vehicle_model_name = repair.vehicle_model
+    if vehicle_model_name and str(vehicle_model_name).isdigit():
+        vmod = VehicleMake.objects.filter(id=int(vehicle_model_name)).first()
+        if vmod:
+            vehicle_model_name = vmod.name
+
+    customer = repair.customer
+    mechanic = repair.mechanic
+
+    problem_resolves = []
+    if hasattr(repair, "problem_resolutions"):
+        problem_resolves = RepairProblemResolveSerializer(
+            repair.problem_resolutions.all(),
+            many=True,
+            context={"request": request} if request is not None else {},
+        ).data
+
+    return {
+        "id": str(repair.id),
+        "status": repair.status,
+        "status_display": repair.get_status_display(),
+        "priority": repair.priority,
+        "service_type": repair.service_type,
+        "service_type_name": service_type_name,
+        "service_categories": [
+            {"id": sc.id, "name": sc.name}
+            for sc in repair.service_categories.all()
+        ],
+        "vehicle_make": repair.vehicle_make,
+        "vehicle_make_name": vehicle_make_name,
+        "vehicle_model": repair.vehicle_model,
+        "vehicle_model_name": vehicle_model_name,
+        "vehicle_year": repair.vehicle_year,
+        "vehicle_vin": repair.vehicle_vin,
+        "vehicle_registration": repair.vehicle_registration,
+        "problem_description": repair.problem_description,
+        "notes": repair.notes,
+        "service_address": repair.service_address,
+        "service_latitude": (
+            float(repair.service_latitude)
+            if repair.service_latitude is not None
+            else None
+        ),
+        "service_longitude": (
+            float(repair.service_longitude)
+            if repair.service_longitude is not None
+            else None
+        ),
+        "estimated_cost": (
+            str(repair.estimated_cost)
+            if repair.estimated_cost is not None
+            else None
+        ),
+        "initial_estimated_cost": (
+            str(repair.initial_estimated_cost)
+            if repair.initial_estimated_cost is not None
+            else None
+        ),
+        "actual_cost": (
+            str(repair.actual_cost)
+            if repair.actual_cost is not None
+            else None
+        ),
+        "payment_method": getattr(repair, "payment_method", None),
+        "payment_status": getattr(repair, "payment_status", None),
+        "cancellation_reason": repair.cancellation_reason,
+        "customer": {
+            "id": str(customer.id),
+            "first_name": customer.first_name,
+            "last_name": customer.last_name,
+            "email": customer.email,
+            "phone_number": customer.phone_number,
+        },
+        "mechanic": (
+            {
+                "id": str(mechanic.id),
+                "first_name": mechanic.first_name,
+                "last_name": mechanic.last_name,
+                "email": mechanic.email,
+                "phone_number": mechanic.phone_number,
+            }
+            if mechanic
+            else None
+        ),
+        "problem_resolves": problem_resolves,
+        "requested_at": repair.requested_at.isoformat() if repair.requested_at else None,
+        "accepted_at": repair.accepted_at.isoformat() if repair.accepted_at else None,
+        "in_transit_at": repair.in_transit_at.isoformat() if repair.in_transit_at else None,
+        "arrived_at": repair.arrived_at.isoformat() if repair.arrived_at else None,
+        "started_at": repair.started_at.isoformat() if repair.started_at else None,
+        "in_progress_at": repair.in_progress_at.isoformat() if repair.in_progress_at else None,
+        "completed_at": repair.completed_at.isoformat() if repair.completed_at else None,
+        "verify_completed_at": (
+            repair.verify_completed_at.isoformat()
+            if repair.verify_completed_at
+            else None
+        ),
+        "cancelled_at": repair.cancelled_at.isoformat() if repair.cancelled_at else None,
+        "rejected_at": repair.rejected_at.isoformat() if repair.rejected_at else None,
+    }
+
+
+class AdminRepairRequestDetailView(APIView):
+    """
+    GET   /api/v1/admin/management/mechanics/repairs/<repair_id>/
+    PATCH /api/v1/admin/management/mechanics/repairs/<repair_id>/
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="Get Single Repair Request Detail",
+        responses={200: openapi.Response("Repair request details"), 404: "Not Found"},
+    )
+    def get(self, request, repair_id):
+        from django.shortcuts import get_object_or_404
+        from mechanics.models import RepairRequest
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        repair = get_object_or_404(
+            RepairRequest.objects.select_related("customer", "mechanic").prefetch_related(
+                "service_categories", "problem_resolutions"
+            ),
+            id=repair_id,
+        )
+        return Response(
+            api_response(
+                message="Repair request details retrieved successfully",
+                status=True,
+                data=_serialize_admin_repair_detail(repair, request=request),
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+    @swagger_auto_schema(
+        operation_summary="Cancel or Override Repair Request Status",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            required=["status"],
+            properties={
+                "status": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    enum=["cancelled", "pending", "completed"],
+                ),
+                "reason": openapi.Schema(type=openapi.TYPE_STRING),
+            },
+        ),
+        responses={200: openapi.Response("Repair request updated")},
+    )
+    def patch(self, request, repair_id):
+        from django.shortcuts import get_object_or_404
+        from mechanics.models import RepairRequest
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        repair = get_object_or_404(
+            RepairRequest.objects.select_related("customer", "mechanic").prefetch_related(
+                "service_categories", "problem_resolutions"
+            ),
+            id=repair_id,
+        )
+        payload = _extract_admin_payload(request)
+        new_status = (payload.get("status") or "").strip().lower()
+        reason = (payload.get("reason") or "").strip()
+
+        allowed_statuses = {"cancelled", "pending", "completed"}
+        if new_status not in allowed_statuses:
+            return Response(
+                api_response(
+                    message=f"Invalid status. Allowed values: {', '.join(sorted(allowed_statuses))}.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        if repair.status == "completed" and new_status == "cancelled":
+            return Response(
+                api_response(
+                    message="Cannot cancel a repair request that is already completed.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        repair.status = new_status
+        if new_status == "cancelled":
+            repair.cancelled_at = timezone.now()
+            if reason:
+                repair.cancellation_reason = reason
+        elif new_status == "completed" and not repair.completed_at:
+            repair.completed_at = timezone.now()
+        repair.save()
+
+        logger.info(
+            "Admin %s updated RepairRequest %s status to '%s' (reason=%s)",
+            request.user.email,
+            repair.id,
+            new_status,
+            reason or "(none)",
+        )
+
+        if new_status == "cancelled":
+            try:
+                NotificationService.create_notification(
+                    user=repair.customer,
+                    title="Repair Request Cancelled",
+                    message=(
+                        f"Your repair request was cancelled by support."
+                        + (f" Reason: {reason}" if reason else "")
+                    ),
+                    notification_type="repair_status",
+                    related_object=repair,
+                    related_object_type="RepairRequest",
+                )
+            except Exception as exc:
+                logger.warning(f"Failed to notify customer on admin cancel: {exc}")
+
+        return Response(
+            api_response(
+                message="Repair request updated successfully",
+                status=True,
+                data=_serialize_admin_repair_detail(repair, request=request),
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+class AdminRepairNearbyMechanicsView(APIView):
+    """
+    GET /api/v1/admin/management/repairs/<repair_id>/nearby-mechanics/
+    Returns approved, active mechanics filtered and sorted by Haversine distance (km)
+    from the repair request's coordinates.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="List Nearby Mechanics for Repair Request (Sorted by Distance)",
+        manual_parameters=[
+            openapi.Parameter(
+                "radius",
+                openapi.IN_QUERY,
+                description="Maximum distance in km (default: 20)",
+                type=openapi.TYPE_NUMBER,
+                default=20,
+            ),
+            openapi.Parameter(
+                "include_all",
+                openapi.IN_QUERY,
+                description="Include all approved mechanics sorted by distance (default: false)",
+                type=openapi.TYPE_BOOLEAN,
+                default=False,
+            ),
+            openapi.Parameter(
+                "search",
+                openapi.IN_QUERY,
+                description="Filter by mechanic name, email, phone, location, or LGA",
+                type=openapi.TYPE_STRING,
+            ),
+        ],
+        responses={200: openapi.Response("Nearby mechanics list")},
+    )
+    def get(self, request, repair_id):
+        from django.db.models import Avg
+        from django.shortcuts import get_object_or_404
+        from mechanics.models import RepairRequest
+        from ogamechanic.modules.location_service import LocationService
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        repair = get_object_or_404(RepairRequest, id=repair_id)
+
+        try:
+            radius_km = float(request.query_params.get("radius", 20))
+            if radius_km <= 0:
+                raise ValueError()
+        except (ValueError, TypeError):
+            return Response(
+                api_response(message="Invalid radius value.", status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        include_all = str(
+            request.query_params.get("include_all", "false")
+        ).strip().lower() in ("true", "1", "yes")
+        search = (request.query_params.get("search") or "").strip()
+
+        has_repair_coords = (
+            repair.service_latitude is not None
+            and repair.service_longitude is not None
+        )
+        repair_lat = float(repair.service_latitude) if has_repair_coords else None
+        repair_lon = float(repair.service_longitude) if has_repair_coords else None
+
+        queryset = (
+            MechanicProfile.objects.filter(
+                is_approved=True,
+                is_active=True,
+                user__is_active=True,
+            )
+            .exclude(user_id=repair.customer_id)
+            .select_related("user")
+            .prefetch_related("specializations", "vehicle_expertise__vehicle_make")
+            .annotate(avg_rating_val=Avg("reviews__rating"))
+        )
+
+        if search:
+            queryset = queryset.filter(
+                Q(user__first_name__icontains=search)
+                | Q(user__last_name__icontains=search)
+                | Q(user__email__icontains=search)
+                | Q(user__phone_number__icontains=search)
+                | Q(location__icontains=search)
+                | Q(lga__icontains=search)
+            )
+
+        # Precompute busy mechanic user IDs in one query
+        busy_mechanic_ids = set(
+            RepairRequest.objects.filter(
+                mechanic__isnull=False,
+                status__in=["accepted", "in_transit", "arrived", "in_progress"],
+            ).values_list("mechanic_id", flat=True)
+        )
+
+        results = []
+        for mp in queryset:
+            distance_km = None
+            if (
+                has_repair_coords
+                and mp.latitude is not None
+                and mp.longitude is not None
+            ):
+                raw_dist = LocationService.haversine_distance(
+                    repair_lat,
+                    repair_lon,
+                    float(mp.latitude),
+                    float(mp.longitude),
+                )
+                distance_km = round(float(raw_dist), 1)
+
+            if not include_all:
+                if distance_km is None or distance_km > radius_km:
+                    continue
+
+            has_active = mp.user_id in busy_mechanic_ids
+            spec_names = [s.name for s in mp.specializations.all()]
+            vehicle_makes = list(
+                dict.fromkeys(
+                    ve.vehicle_make.name
+                    for ve in mp.vehicle_expertise.all()
+                    if ve.vehicle_make
+                )
+            )
+            rating_val = getattr(mp, "avg_rating_val", None)
+
+            results.append(
+                {
+                    "id": mp.id,
+                    "user_id": str(mp.user_id),
+                    "first_name": mp.user.first_name,
+                    "last_name": mp.user.last_name,
+                    "email": mp.user.email,
+                    "phone_number": mp.user.phone_number,
+                    "location": mp.location,
+                    "lga": mp.lga,
+                    "distance_km": distance_km,
+                    "rating": round(float(rating_val), 1) if rating_val is not None else None,
+                    "has_active_repair_request": has_active,
+                    "specializations": spec_names,
+                    "vehicle_makes": vehicle_makes,
+                }
+            )
+
+        # Sort nearest first; tie-break by availability (available mechanics first),
+        # placing mechanics with unknown coordinates at the bottom.
+        results.sort(
+            key=lambda item: (
+                item["distance_km"] is None,
+                item["distance_km"] if item["distance_km"] is not None else 1e9,
+                item["has_active_repair_request"],
+            )
+        )
+
+        return Response(
+            api_response(
+                message="Nearby mechanics retrieved successfully",
+                status=True,
+                data={
+                    "repair_id": str(repair.id),
+                    "radius_km": radius_km,
+                    "include_all": include_all,
+                    "total_count": len(results),
+                    "mechanics": results,
+                },
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+class AdminRepairAssignMechanicView(APIView):
+    """
+    POST /api/v1/admin/management/repairs/<repair_id>/assign-mechanic/
+    Assign or reassign an approved mechanic to a repair request and notify both parties.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="Assign or Reassign Mechanic to Repair Request",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            required=["mechanic_id"],
+            properties={
+                "mechanic_id": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="Mechanic user UUID or MechanicProfile integer ID",
+                ),
+                "estimated_cost": openapi.Schema(
+                    type=openapi.TYPE_NUMBER,
+                    description="Optional estimated cost override",
+                ),
+                "note": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    description="Optional internal dispatch note",
+                ),
+            },
+        ),
+        responses={
+            200: openapi.Response("Mechanic assigned successfully"),
+            400: "Invalid mechanic or repair status",
+            404: "Repair request or mechanic not found",
+        },
+    )
+    def post(self, request, repair_id):
+        from decimal import Decimal, InvalidOperation
+        from django.shortcuts import get_object_or_404
+        from mechanics.models import RepairRequest
+        from users.models import Role
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        repair = get_object_or_404(
+            RepairRequest.objects.select_related("customer", "mechanic"),
+            id=repair_id,
+        )
+
+        if repair.status not in ("pending", "accepted"):
+            return Response(
+                api_response(
+                    message=(
+                        f"Cannot assign a mechanic when repair status is '{repair.status}'. "
+                        "Only 'pending' or 'accepted' repair requests can be assigned."
+                    ),
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = _extract_admin_payload(request)
+        mechanic_id = payload.get("mechanic_id")
+        if not mechanic_id:
+            return Response(
+                api_response(message="mechanic_id is required.", status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Accept either MechanicProfile integer ID or User UUID
+        mechanic_profile = None
+        if str(mechanic_id).isdigit():
+            mechanic_profile = (
+                MechanicProfile.objects.select_related("user")
+                .filter(id=int(mechanic_id))
+                .first()
+            )
+        if mechanic_profile is None:
+            try:
+                mechanic_profile = (
+                    MechanicProfile.objects.select_related("user")
+                    .filter(user_id=mechanic_id)
+                    .first()
+                )
+            except Exception:
+                mechanic_profile = None
+
+        if mechanic_profile is None:
+            return Response(
+                api_response(message="Mechanic not found.", status=False),
+                status=http_status.HTTP_404_NOT_FOUND,
+            )
+
+        mechanic_user = mechanic_profile.user
+        if not (
+            mechanic_profile.is_approved
+            and mechanic_profile.is_active
+            and mechanic_user.is_active
+        ):
+            return Response(
+                api_response(
+                    message="Selected mechanic must be approved and active.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        if mechanic_user.id == repair.customer_id:
+            return Response(
+                api_response(
+                    message="Cannot assign the customer as their own mechanic.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        estimated_cost_raw = payload.get("estimated_cost")
+        if estimated_cost_raw is not None and str(estimated_cost_raw).strip() != "":
+            try:
+                estimated_cost_val = Decimal(str(estimated_cost_raw))
+                if estimated_cost_val < 0:
+                    raise InvalidOperation()
+                repair.estimated_cost = estimated_cost_val
+            except (InvalidOperation, ValueError):
+                return Response(
+                    api_response(
+                        message="estimated_cost must be a valid non-negative number.",
+                        status=False,
+                    ),
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+
+        note = (payload.get("note") or "").strip()
+
+        # Assign (or reassign) mechanic
+        repair.mechanic = mechanic_user
+        repair.status = "accepted"
+        repair.accepted_at = timezone.now()
+        if note:
+            prefix = f"[Admin Dispatch by {request.user.email}]: {note}"
+            repair.notes = f"{repair.notes}\n{prefix}".strip() if repair.notes else prefix
+        repair.save()
+        repair.notified_mechanics.add(mechanic_user)
+
+        mechanic_name = mechanic_user.get_full_name() or mechanic_user.email
+        customer_name = repair.customer.get_full_name() or repair.customer.email
+
+        # Notify customer
+        try:
+            otp_text = (
+                f" Please provide them with this OTP code to start the repair: {repair.otp_code}"
+                if repair.otp_code
+                else ""
+            )
+            NotificationService.create_notification(
+                user=repair.customer,
+                title="Mechanic Assigned to Your Request",
+                message=(
+                    f"{mechanic_name} has been assigned to your repair request by support. "
+                    f"They will contact you shortly.{otp_text}"
+                ),
+                notification_type="success",
+                related_object=repair,
+                related_object_type="RepairRequest",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to notify customer on admin dispatch: {exc}")
+
+        # Notify assigned mechanic
+        try:
+            mechanic_role, _ = Role.objects.get_or_create(name=Role.MECHANIC)
+            NotificationService.create_notification(
+                user=mechanic_user,
+                title="New Repair Request Assigned",
+                message=(
+                    f"Support assigned you to a repair request from {customer_name} "
+                    f"at {repair.service_address}. Open the app to view details and head over."
+                ),
+                notification_type="repair_status",
+                role=mechanic_role,
+                related_object=repair,
+                related_object_type="RepairRequest",
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to notify mechanic on admin dispatch: {exc}")
+
+        logger.info(
+            "Admin %s assigned mechanic %s to RepairRequest %s (note=%s)",
+            request.user.email,
+            mechanic_user.email,
+            repair.id,
+            note or "(none)",
+        )
+
+        return Response(
+            api_response(
+                message="Mechanic assigned to repair request successfully",
+                status=True,
+                data={
+                    "id": str(repair.id),
+                    "status": repair.status,
+                    "estimated_cost": (
+                        str(repair.estimated_cost)
+                        if repair.estimated_cost is not None
+                        else None
+                    ),
+                    "accepted_at": (
+                        repair.accepted_at.isoformat() if repair.accepted_at else None
+                    ),
+                    "mechanic": {
+                        "id": str(mechanic_user.id),
+                        "first_name": mechanic_user.first_name,
+                        "last_name": mechanic_user.last_name,
+                        "email": mechanic_user.email,
+                        "phone_number": mechanic_user.phone_number,
+                    },
+                },
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+class AdminProductDetailModerationView(APIView):
+    """
+    GET   /api/v1/admin/management/products/<product_id>/
+    PATCH /api/v1/admin/management/products/<product_id>/
+    Refresh-safe product detail and reversible soft-unlist/archive/restore (NO hard DELETE).
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="Get Single Product Detail (Admin)",
+        responses={200: openapi.Response("Product detail"), 404: "Not Found"},
+    )
+    def get(self, request, product_id):
+        from django.shortcuts import get_object_or_404
+        from products.models import Product
+        from products.serializers import ProductSerializer
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        product = get_object_or_404(
+            Product.objects.select_related("merchant", "category"),
+            id=product_id,
+        )
+        return Response(
+            api_response(
+                message="Product retrieved successfully",
+                status=True,
+                data=ProductSerializer(product, context={"request": request}).data,
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+    @swagger_auto_schema(
+        operation_summary="Soft-Unlist, Archive, or Restore Product (Admin)",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            properties={
+                "is_active": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+                "availability": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    enum=["in_stock", "reserved", "sold"],
+                ),
+                "reason": openapi.Schema(type=openapi.TYPE_STRING),
+            },
+        ),
+        responses={200: openapi.Response("Product updated")},
+    )
+    def patch(self, request, product_id):
+        from django.shortcuts import get_object_or_404
+        from products.models import Product
+        from products.serializers import ProductSerializer
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        product = get_object_or_404(
+            Product.objects.select_related("merchant", "category"),
+            id=product_id,
+        )
+        payload = _extract_admin_payload(request)
+        reason = (payload.get("reason") or "").strip()
+
+        updated_fields = []
+        if "is_active" in payload:
+            new_active = bool(payload["is_active"])
+            if not new_active and not reason:
+                return Response(
+                    api_response(
+                        message="A reason is required when unlisting/archiving a product.",
+                        status=False,
+                    ),
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            product.is_active = new_active
+            updated_fields.append("is_active")
+
+        if "availability" in payload and payload["availability"] is not None:
+            avail = str(payload["availability"]).strip()
+            valid_avail = {c[0] for c in Product.AVAILABILITY_CHOICES}
+            if avail not in valid_avail:
+                return Response(
+                    api_response(
+                        message=f"Invalid availability. Allowed: {', '.join(sorted(valid_avail))}.",
+                        status=False,
+                    ),
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+            product.availability = avail
+            updated_fields.append("availability")
+
+        if not updated_fields:
+            return Response(
+                api_response(
+                    message="Provide at least one field to update (is_active or availability).",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        product.save(update_fields=updated_fields + ["updated_at"])
+
+        logger.info(
+            "Admin %s moderated Product %s | fields=%s | is_active=%s | reason=%s",
+            request.user.email,
+            product.id,
+            updated_fields,
+            product.is_active,
+            reason or "(none)",
+        )
+
+        if "is_active" in updated_fields and not product.is_active and product.merchant:
+            try:
+                NotificationService.create_notification(
+                    user=product.merchant,
+                    title="Product Listing Unlisted",
+                    message=(
+                        f'Your listing "{product.name}" was unlisted by an admin. '
+                        f"Reason: {reason}"
+                    ),
+                    notification_type="warning",
+                    related_object=product,
+                    related_object_type="Product",
+                )
+            except Exception as exc:
+                logger.warning(f"Failed to notify merchant on product unlist: {exc}")
+
+        return Response(
+            api_response(
+                message="Product updated successfully",
+                status=True,
+                data=ProductSerializer(product, context={"request": request}).data,
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+class AdminProductBulkStatusView(APIView):
+    """
+    POST /api/v1/admin/management/products/bulk-status/
+    Guardrailed reversible bulk soft-unlist / restore (max 25 items per call).
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="Bulk Soft-Unlist or Restore Products (Max 25)",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            required=["product_ids", "is_active"],
+            properties={
+                "product_ids": openapi.Schema(
+                    type=openapi.TYPE_ARRAY,
+                    items=openapi.Schema(type=openapi.TYPE_STRING),
+                ),
+                "is_active": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+                "reason": openapi.Schema(type=openapi.TYPE_STRING),
+            },
+        ),
+        responses={200: openapi.Response("Products updated")},
+    )
+    def post(self, request):
+        from products.models import Product
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = _extract_admin_payload(request)
+        product_ids = payload.get("product_ids")
+        if not isinstance(product_ids, list) or len(product_ids) == 0:
+            return Response(
+                api_response(
+                    message="product_ids must be a non-empty list of product IDs.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        if len(product_ids) > 25:
+            return Response(
+                api_response(
+                    message="Bulk status updates are capped at 25 products per request.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+        if "is_active" not in payload:
+            return Response(
+                api_response(message="is_active is required.", status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        is_active = bool(payload["is_active"])
+        reason = (payload.get("reason") or "").strip()
+        if not is_active and not reason:
+            return Response(
+                api_response(
+                    message="A reason is required when bulk-unlisting products.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        import uuid as uuid_lib
+
+        validated_ids = []
+        for pid in product_ids:
+            try:
+                validated_ids.append(uuid_lib.UUID(str(pid)))
+            except (ValueError, TypeError, AttributeError):
+                return Response(
+                    api_response(
+                        message=f"Invalid product ID format: {pid}",
+                        status=False,
+                    ),
+                    status=http_status.HTTP_400_BAD_REQUEST,
+                )
+
+        qs = Product.objects.filter(id__in=validated_ids)
+        matched_ids = [str(pid) for pid in qs.values_list("id", flat=True)]
+        updated_count = qs.update(is_active=is_active, updated_at=timezone.now())
+
+        logger.info(
+            "Admin %s bulk-updated %d products | is_active=%s | reason=%s | ids=%s",
+            request.user.email,
+            updated_count,
+            is_active,
+            reason or "(none)",
+            matched_ids,
+        )
+
+        return Response(
+            api_response(
+                message=f"{updated_count} products updated successfully",
+                status=True,
+                data={
+                    "updated_count": updated_count,
+                    "product_ids": matched_ids,
+                },
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+def _serialize_admin_withdrawal(tx):
+    """Serialize a withdrawal Transaction for the Admin Withdrawals queue."""
+    from users.models import BankAccount
+
+    user = tx.wallet.user if tx.wallet else None
+    meta = tx.metadata if isinstance(tx.metadata, dict) else {}
+
+    bank_info = None
+    if meta.get("bank_name") or meta.get("account_number"):
+        bank_info = {
+            "bank_name": meta.get("bank_name"),
+            "account_number": meta.get("account_number"),
+            "account_name": meta.get("account_name"),
+        }
+    elif user is not None:
+        acct = BankAccount.objects.filter(user=user).order_by("-is_default", "-id").first()
+        if acct:
+            bank_info = {
+                "bank_name": acct.bank_name,
+                "account_number": acct.account_number,
+                "account_name": acct.account_name,
+            }
+
+    return {
+        "id": tx.id,
+        "reference": tx.reference,
+        "amount": str(tx.amount),
+        "fee": str(tx.fee),
+        "net_amount": str(tx.net_amount),
+        "status": tx.status,
+        "failure_reason": meta.get("failure_reason") or meta.get("rejection_reason"),
+        "user": (
+            {
+                "id": str(user.id),
+                "first_name": user.first_name,
+                "last_name": user.last_name,
+                "email": user.email,
+                "role": user.active_role.name if user.active_role else None,
+            }
+            if user
+            else None
+        ),
+        "bank_account": bank_info,
+        "created_at": tx.created_at.isoformat() if tx.created_at else None,
+        "updated_at": tx.updated_at.isoformat() if tx.updated_at else None,
+    }
+
+
+class AdminWithdrawalListView(APIView):
+    """
+    GET /api/v1/admin/management/withdrawals/
+    List and filter withdrawal/payout requests across the platform.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="List Withdrawals / Payouts (Admin)",
+        manual_parameters=[
+            openapi.Parameter("status", openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter("search", openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter("limit", openapi.IN_QUERY, type=openapi.TYPE_INTEGER, default=20),
+            openapi.Parameter("offset", openapi.IN_QUERY, type=openapi.TYPE_INTEGER, default=0),
+        ],
+        responses={200: openapi.Response("Withdrawals list")},
+    )
+    def get(self, request):
+        from users.models import Transaction
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            limit = min(max(int(request.query_params.get("limit", 20)), 1), 100)
+            offset = max(int(request.query_params.get("offset", 0)), 0)
+        except (ValueError, TypeError):
+            return Response(
+                api_response(message="Invalid limit or offset.", status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        queryset = (
+            Transaction.objects.filter(transaction_type="withdrawal")
+            .select_related("wallet", "wallet__user", "wallet__user__active_role")
+            .order_by("-created_at")
+        )
+
+        status_filter = (request.query_params.get("status") or "").strip().lower()
+        if status_filter:
+            if status_filter == "rejected":
+                queryset = queryset.filter(status__in=["cancelled", "failed"])
+            else:
+                queryset = queryset.filter(status=status_filter)
+
+        search = (request.query_params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(reference__icontains=search)
+                | Q(wallet__user__email__icontains=search)
+                | Q(wallet__user__first_name__icontains=search)
+                | Q(wallet__user__last_name__icontains=search)
+            )
+
+        total_count = queryset.count()
+        items = [_serialize_admin_withdrawal(tx) for tx in queryset[offset : offset + limit]]
+
+        return Response(
+            api_response(
+                message="Withdrawals retrieved successfully",
+                status=True,
+                data={
+                    "total_count": total_count,
+                    "limit": limit,
+                    "offset": offset,
+                    "withdrawals": items,
+                },
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+class AdminWithdrawalActionView(APIView):
+    """
+    PATCH /api/v1/admin/management/withdrawals/<withdrawal_id>/
+    Approve or reject a pending withdrawal (atomically refunds wallet on reject).
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="Approve or Reject Withdrawal (Admin)",
+        request_body=openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            required=["action"],
+            properties={
+                "action": openapi.Schema(
+                    type=openapi.TYPE_STRING,
+                    enum=["approve", "reject"],
+                ),
+                "reason": openapi.Schema(type=openapi.TYPE_STRING),
+            },
+        ),
+        responses={200: openapi.Response("Withdrawal updated")},
+    )
+    def patch(self, request, withdrawal_id):
+        from django.db import transaction as db_transaction
+        from django.shortcuts import get_object_or_404
+        from users.models import Transaction
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        tx = get_object_or_404(
+            Transaction.objects.select_related("wallet", "wallet__user"),
+            id=withdrawal_id,
+            transaction_type="withdrawal",
+        )
+        if tx.status not in ("pending", "processing"):
+            return Response(
+                api_response(
+                    message=f"Withdrawal is already '{tx.status}' and cannot be modified.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = _extract_admin_payload(request)
+        action = (payload.get("action") or "").strip().lower()
+        reason = (payload.get("reason") or "").strip()
+
+        if action not in ("approve", "reject"):
+            return Response(
+                api_response(
+                    message="Invalid action. Allowed values: approve, reject.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        if action == "reject" and not reason:
+            return Response(
+                api_response(
+                    message="A reason is required when rejecting a withdrawal.",
+                    status=False,
+                ),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        with db_transaction.atomic():
+            meta = dict(tx.metadata) if isinstance(tx.metadata, dict) else {}
+            meta["reviewed_by"] = request.user.email
+            meta["reviewed_at"] = timezone.now().isoformat()
+
+            if action == "approve":
+                tx.status = "completed"
+                if reason:
+                    meta["approval_note"] = reason
+                tx.metadata = meta
+                tx.save(update_fields=["status", "metadata", "updated_at"])
+            else:
+                tx.status = "cancelled"
+                meta["failure_reason"] = reason
+                tx.metadata = meta
+                tx.save(update_fields=["status", "metadata", "updated_at"])
+                if tx.wallet is not None:
+                    tx.wallet.credit(
+                        tx.amount,
+                        description=f"Refund for rejected withdrawal {tx.reference or tx.id}: {reason}",
+                    )
+
+        if tx.wallet and tx.wallet.user:
+            try:
+                NotificationService.create_notification(
+                    user=tx.wallet.user,
+                    title=(
+                        "Withdrawal Approved"
+                        if action == "approve"
+                        else "Withdrawal Rejected"
+                    ),
+                    message=(
+                        f"Your withdrawal of {tx.amount} has been approved."
+                        if action == "approve"
+                        else f"Your withdrawal of {tx.amount} was rejected ({reason}) and refunded to your wallet."
+                    ),
+                    notification_type="success" if action == "approve" else "warning",
+                )
+            except Exception as exc:
+                logger.warning(f"Failed to notify user on withdrawal action: {exc}")
+
+        return Response(
+            api_response(
+                message=f"Withdrawal {action}d successfully",
+                status=True,
+                data=_serialize_admin_withdrawal(tx),
+            ),
+            status=http_status.HTTP_200_OK,
+        )
+
+
+class AdminRentalBookingListView(APIView):
+    """
+    GET /api/v1/admin/management/rentals/bookings/
+    Global oversight of all car rental bookings across the platform.
+    """
+
+    permission_classes = [IsAdminUser]
+
+    @swagger_auto_schema(
+        operation_summary="List All Rental Bookings (Admin)",
+        manual_parameters=[
+            openapi.Parameter("status", openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter("search", openapi.IN_QUERY, type=openapi.TYPE_STRING),
+            openapi.Parameter("limit", openapi.IN_QUERY, type=openapi.TYPE_INTEGER, default=20),
+            openapi.Parameter("offset", openapi.IN_QUERY, type=openapi.TYPE_INTEGER, default=0),
+        ],
+        responses={200: openapi.Response("Rental bookings list")},
+    )
+    def get(self, request):
+        from products.serializers import _build_abs_image_url
+        from rentals.models import RentalBooking
+
+        status_, err_msg = get_incoming_request_checks(request)
+        if not status_:
+            return Response(
+                api_response(message=err_msg, status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            limit = min(max(int(request.query_params.get("limit", 20)), 1), 100)
+            offset = max(int(request.query_params.get("offset", 0)), 0)
+        except (ValueError, TypeError):
+            return Response(
+                api_response(message="Invalid limit or offset.", status=False),
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        queryset = (
+            RentalBooking.objects.select_related(
+                "customer",
+                "product",
+                "product__merchant",
+                "product__merchant__merchant_profile",
+            )
+            .prefetch_related("product__images")
+            .order_by("-booked_at")
+        )
+
+        status_filter = (request.query_params.get("status") or "").strip().lower()
+        if status_filter:
+            queryset = queryset.filter(status=status_filter)
+
+        search = (request.query_params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(booking_reference__icontains=search)
+                | Q(product__name__icontains=search)
+                | Q(customer__email__icontains=search)
+                | Q(customer__first_name__icontains=search)
+                | Q(customer__last_name__icontains=search)
+                | Q(product__merchant__email__icontains=search)
+            )
+
+        total_count = queryset.count()
+        bookings = []
+        for booking in queryset[offset : offset + limit]:
+            product = booking.product
+            first_img = product.images.first() if product else None
+            img_url = (
+                _build_abs_image_url(first_img.image, request=request)
+                if first_img and first_img.image
+                else None
+            )
+            merchant = product.merchant if product else None
+            mp = getattr(merchant, "merchant_profile", None) if merchant else None
+
+            bookings.append(
+                {
+                    "id": str(booking.id),
+                    "booking_reference": booking.booking_reference,
+                    "status": booking.status,
+                    "start_date": booking.start_date.isoformat() if booking.start_date else None,
+                    "end_date": booking.end_date.isoformat() if booking.end_date else None,
+                    "daily_rate": str(booking.daily_rate),
+                    "total_amount": str(booking.total_amount),
+                    "pickup_location": booking.pickup_location,
+                    "return_location": booking.return_location,
+                    "vehicle": (
+                        {
+                            "id": str(product.id),
+                            "name": product.name,
+                            "image": img_url,
+                        }
+                        if product
+                        else None
+                    ),
+                    "customer": (
+                        {
+                            "id": str(booking.customer.id),
+                            "first_name": booking.customer.first_name,
+                            "last_name": booking.customer.last_name,
+                            "email": booking.customer.email,
+                        }
+                        if booking.customer
+                        else None
+                    ),
+                    "merchant": (
+                        {
+                            "id": str(merchant.id),
+                            "business_name": (
+                                mp.store_name
+                                if mp and mp.store_name
+                                else (merchant.get_full_name() or merchant.email)
+                            ),
+                            "email": merchant.email,
+                        }
+                        if merchant
+                        else None
+                    ),
+                    "created_at": booking.booked_at.isoformat() if booking.booked_at else None,
+                }
+            )
+
+        return Response(
+            api_response(
+                message="Rental bookings retrieved successfully",
+                status=True,
+                data={
+                    "total_count": total_count,
+                    "limit": limit,
+                    "offset": offset,
+                    "bookings": bookings,
+                },
             ),
             status=http_status.HTTP_200_OK,
         )
